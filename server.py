@@ -154,7 +154,7 @@ def _discover() -> dict[str, SoCo]:
     found: set[SoCo] = set()
     for host in SONOS_HOSTS:
         try:
-            found |= set(SoCo(host).all_zones)
+            found |= set(SoCo(host).visible_zones)
             break  # one reachable seed returns the whole topology
         except Exception:
             continue
@@ -198,7 +198,7 @@ def _group_desc(g) -> dict:
     return {
         "group": g.label,
         "coordinator": g.coordinator.player_name,
-        "players": sorted(m.player_name for m in g.members),
+        "players": sorted({m.player_name for m in g.members if m.is_visible}),
     }
 
 
@@ -422,10 +422,10 @@ def _favorites(c: SoCo):
 
 
 @tool()
-def get_favorites(player_name: str | None = None) -> list[str]:
+def get_favorites(player_name: str | None = None) -> dict:
     """List the household's Sonos Favorites by title."""
     c = player(player_name) if player_name else next(iter(zones().values()))
-    return [f.title for f in _favorites(c)]
+    return {"favorites": [f.title for f in _favorites(c)]}
 
 
 @tool()
@@ -450,10 +450,10 @@ def play_favorite(player_name: str, favorite: str) -> str:
 
 
 @tool()
-def get_playlists() -> list[str]:
+def get_playlists() -> dict:
     """List Sonos playlists saved in the S1 system."""
     any_zone = next(iter(zones().values()))
-    return [p.title for p in any_zone.get_sonos_playlists(complete_result=True)]
+    return {"playlists": [p.title for p in any_zone.get_sonos_playlists(complete_result=True)]}
 
 
 @tool()
@@ -475,13 +475,13 @@ def play_playlist(player_name: str, playlist: str, shuffle: bool = False) -> str
 
 
 @tool()
-def get_queue(player_name: str, limit: int = 50) -> list[dict]:
+def get_queue(player_name: str, limit: int = 50) -> dict:
     """Show the play queue for the group containing this player."""
     c = coordinator(player_name)
-    return [
+    return {"group": c.group.label, "queue": [
         {"index": i, "title": t.title, "artist": getattr(t, "creator", None), "album": getattr(t, "album", None)}
         for i, t in enumerate(c.get_queue(max_items=limit))
-    ]
+    ]}
 
 
 @tool()
@@ -579,12 +579,12 @@ def set_sleep_timer(player_name: str, minutes: int | None) -> str:
 
 
 @tool()
-def list_alarms() -> list[dict]:
+def list_alarms() -> dict:
     """List alarms configured in the S1 system."""
     from soco.alarms import get_alarms
 
     any_zone = next(iter(zones().values()))
-    return [
+    return {"alarms": [
         {
             "id": a.alarm_id,
             "room": a.zone.player_name,
@@ -594,7 +594,7 @@ def list_alarms() -> list[dict]:
             "volume": a.volume,
         }
         for a in get_alarms(any_zone)
-    ]
+    ]}
 
 
 # --------------------------------------------------------------------------
@@ -636,7 +636,7 @@ def search_spotify(
     query: str,
     type: Literal["track", "album", "artist", "playlist"] = "track",
     limit: int = 10,
-) -> list[dict]:
+) -> dict:
     """Search Spotify. Returns items with a spotify: URI to pass to play_spotify."""
     data = _spotify_get("search", {"q": query, "type": type, "limit": max(1, min(limit, 50)), "market": SPOTIFY_MARKET})
     out = []
@@ -651,7 +651,7 @@ def search_spotify(
         if type == "playlist":
             entry["owner"] = (item.get("owner") or {}).get("display_name")
         out.append(entry)
-    return out
+    return {"results": out}
 
 
 @tool()
