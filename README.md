@@ -24,11 +24,11 @@ Speakers are addressed by room name (case-insensitive; a partial match works if 
 Multi-arch images (amd64, arm64) are published to GHCR:
 
 - `ghcr.io/unrealjune/sonos-s1-mcp:edge` is rebuilt from `main` on every push and nightly.
-- `ghcr.io/unrealjune/sonos-s1-mcp:X.Y.Z`, `:X.Y`, and `:latest` are built from `vX.Y.Z` tags.
+- `ghcr.io/unrealjune/sonos-s1-mcp:X.Y.Z`, `:X.Y`, and `:latest` are built on every automatic release (see Development).
 
 ### Helm (Kubernetes)
 
-The chart is published as an OCI artifact on each `vX.Y.Z` tag:
+The chart is published as an OCI artifact on every release, with chart version = app version = image tag:
 
 ```bash
 helm install sonos oci://ghcr.io/unrealjune/charts/sonos-s1-mcp --version 0.1.0 \
@@ -97,7 +97,7 @@ Playback goes through the Spotify account that's **linked in your Sonos S1 app**
 - `scripts/smoke.sh <image>` checks health, 401s, OAuth metadata, and tool listing. CI runs it on every PR.
 - Dependabot opens weekly PRs for pip, the Docker base image, and GitHub Actions. Every update (patch, minor, and major) gets auto-merge, and it merges only after the required `ci-ok` check passes. An hourly sweep re-arms any PR that GitHub dropped auto-merge on.
 - Auto-merging GitHub Actions bumps needs an `AUTOMERGE_TOKEN` secret, because the built-in token can't merge workflow-file changes. Create a fine-grained PAT scoped to this repo with **Contents**, **Pull requests**, and **Workflows** set to read/write. Add it as both an Actions secret and a Dependabot secret.
-- To release, push a `vX.Y.Z` tag. That publishes the versioned image and the chart.
+- **Releases are automatic.** Every push to `main` that changes something shippable gets the next version from [`scripts/next-version.sh`](scripts/next-version.sh): `feat:` bumps the minor version, `type!:` or `BREAKING CHANGE` bumps the major version (the minor while on 0.x), and anything else (fixes, Dependabot bumps) bumps the patch. The run tags `vX.Y.Z`, creates a GitHub release, and publishes the image and chart. Changes only to CI, docs, or scripts don't release. A nightly run picks up merges that didn't trigger `push`.
 
 ## Caveats
 

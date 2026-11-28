@@ -1,30 +1,53 @@
 name: Release
 
-# main -> :edge and :sha-xxxx. Tags vX.Y.Z -> :X.Y.Z, :X.Y, :latest, plus the Helm chart.
-# Dependabot auto-merges use GITHUB_TOKEN and so don't fire `push`; the nightly
-# schedule rebuilds :edge to pick those up, along with base-image patches.
+# Every push to main is versioned automatically (scripts/next-version.sh reads
+# conventional-commit prefixes since the last tag) and, when something
+# shippable changed, released as:
+#   image  ghcr.io/<owner>/sonos-s1-mcp:X.Y.Z, :X.Y, :latest   (+ :edge, :sha-…)
+#   chart  oci://ghcr.io/<owner>/charts/sonos-s1-mcp  X.Y.Z (appVersion X.Y.Z)
+#   tag    vX.Y.Z with a GitHub release and generated notes
+#
+# Merges made with the built-in GITHUB_TOKEN (Dependabot auto-merge without
+# AUTOMERGE_TOKEN) don't fire `push`, so a nightly run releases anything that
+# landed that way, and rebuilds :edge for base-image patches.
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: read
-  packages: write
-
-env:
-  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
-  image:
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      release: ${{ steps.next.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: next
+        run: |
+          scripts/next-version.sh | tee -a "$GITHUB_OUTPUT"
+
+  image:
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v5
       - id: image
-        run: echo "name=${IMAGE,,}" >> "$GITHUB_OUTPUT"
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v3
@@ -38,9 +61,12 @@ jobs:
           images: ${{ steps.image.outputs.name }}
           tags: |
             type=edge,branch=main
-            type=sha,enable=${{ github.ref == 'refs/heads/main' }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=semver,pattern={{version}},value=${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.release == 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -51,19 +77,26 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  chart:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: image
+  release:
+    if: needs.version.outputs.release == 'true'
+    needs: [version, image]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v5
       - uses: azure/setup-helm@v4
-      - name: Package and push chart to GHCR
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push chart to GHCR
         run: |
-          version="${GITHUB_REF_NAME#v}"
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm package charts/sonos-s1-mcp --version "$version" --app-version "$version"
-          helm push "sonos-s1-mcp-${version}.tgz" "oci://ghcr.io/${owner}/charts"
+          helm package charts/sonos-s1-mcp --version "$VERSION" --app-version "$VERSION"
+          helm push "sonos-s1-mcp-${VERSION}.tgz" "oci://ghcr.io/${owner}/charts"
+      - name: Tag and create GitHub release
+        run: |
+          gh release create "v${VERSION}" --target "$GITHUB_SHA" --title "v${VERSION}" --generate-notes \
+            "sonos-s1-mcp-${VERSION}.tgz"
