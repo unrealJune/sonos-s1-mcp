@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install ruff && ruff check --select E9,F server.py
+      - run: pip install ruff && ruff check --select E9,F server.py oauth.py spotify_user.py tests
       - uses: azure/setup-helm@v5
       - run: |
           helm lint charts/sonos-s1-mcp

@@ -31,6 +31,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
 from oauth import SCOPE, OIDCAuthServer
+from spotify_user import SpotifyUser
 
 # --------------------------------------------------------------------------
 # Config
@@ -61,6 +62,9 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 SPOTIFY_MARKET = os.environ.get("SPOTIFY_MARKET", "US")
+# Overridable for tests only.
+SPOTIFY_ACCOUNTS_URL = os.environ.get("SPOTIFY_ACCOUNTS_URL", "https://accounts.spotify.com").rstrip("/")
+SPOTIFY_API_URL = os.environ.get("SPOTIFY_API_URL", "https://api.spotify.com/v1").rstrip("/")
 
 oauth: OIDCAuthServer | None = None
 _auth_kwargs = {}
@@ -597,7 +601,7 @@ def _spotify_get(path: str, params: dict) -> dict:
         raise RuntimeError("Spotify search needs SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.")
     if time.time() > _sp_token[1] - 60:
         r = httpx.post(
-            "https://accounts.spotify.com/api/token",
+            f"{SPOTIFY_ACCOUNTS_URL}/api/token",
             data={"grant_type": "client_credentials"},
             auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
             timeout=10,
@@ -606,7 +610,7 @@ def _spotify_get(path: str, params: dict) -> dict:
         j = r.json()
         _sp_token = (j["access_token"], time.time() + j["expires_in"])
     r = httpx.get(
-        f"https://api.spotify.com/v1/{path}",
+        f"{SPOTIFY_API_URL}/{path}",
         params=params,
         headers={"Authorization": f"Bearer {_sp_token[0]}"},
         timeout=10,
@@ -678,11 +682,156 @@ def play_spotify(
 
 
 # --------------------------------------------------------------------------
+# Your Spotify listening (read-only, needs a one-time account link)
+# --------------------------------------------------------------------------
+spotify_user = SpotifyUser(
+    client_id=SPOTIFY_CLIENT_ID,
+    client_secret=SPOTIFY_CLIENT_SECRET,
+    public_url=PUBLIC_URL,
+    data_dir=DATA_DIR,
+    accounts_url=SPOTIFY_ACCOUNTS_URL,
+    api_url=SPOTIFY_API_URL,
+)
+TimeRange = Literal["short_term", "medium_term", "long_term"]
+
+
+def _track(t: dict) -> dict:
+    return {"name": t["name"], "artist": _artists(t), "album": (t.get("album") or {}).get("name"), "uri": t["uri"]}
+
+
+def _clamp(n: int, hi: int = 50) -> int:
+    return max(1, min(n, hi))
+
+
+@tool()
+def connect_spotify_account(reconnect: bool = False) -> dict:
+    """Link the user's Spotify account (read-only) so the listening tools work. Returns the current
+    link, or a login URL the user must open in their browser; it expires after 15 minutes and works once.
+    Pass reconnect=True to link a different account."""
+    st = spotify_user.status()
+    if st["connected"] and not reconnect:
+        return {**st, "note": "Already connected. Pass reconnect=True to link a different account."}
+    return {**st, "login_url": spotify_user.login_url(),
+            "note": "Ask the user to open login_url and approve; then the listening tools work."}
+
+
+@tool()
+def disconnect_spotify_account() -> str:
+    """Forget the linked Spotify account (deletes the stored token)."""
+    spotify_user.disconnect()
+    return "Spotify account disconnected. Remove the app's access at spotify.com/account/apps to revoke it fully."
+
+
+@tool()
+def get_my_top_tracks(time_range: TimeRange = "short_term", limit: int = 20) -> dict:
+    """The user's most-played Spotify tracks. short_term ≈ last 4 weeks (closest to On Repeat),
+    medium_term ≈ 6 months, long_term ≈ all time."""
+    data = spotify_user.get("me/top/tracks", {"time_range": time_range, "limit": _clamp(limit)})
+    return {"time_range": time_range, "tracks": [_track(t) for t in data["items"]]}
+
+
+@tool()
+def get_my_top_artists(time_range: TimeRange = "short_term", limit: int = 20) -> dict:
+    """The user's most-played Spotify artists, with genres. short_term ≈ last 4 weeks,
+    medium_term ≈ 6 months, long_term ≈ all time."""
+    data = spotify_user.get("me/top/artists", {"time_range": time_range, "limit": _clamp(limit)})
+    return {"time_range": time_range, "artists": [
+        {"name": a["name"], "genres": a.get("genres", []), "uri": a["uri"]} for a in data["items"]]}
+
+
+@tool()
+def get_my_recently_played(limit: int = 30) -> dict:
+    """Tracks the user recently played on Spotify (any device, newest first; up to 50).
+    Plays through Sonos may not appear here."""
+    data = spotify_user.get("me/player/recently-played", {"limit": _clamp(limit)})
+    return {"tracks": [{**_track(i["track"]), "played_at": i["played_at"]} for i in data["items"]]}
+
+
+@tool()
+def get_my_spotify_playback() -> dict:
+    """What the user is playing on Spotify right now (phone, computer, Connect devices), if anything.
+    For the Sonos speakers use get_now_playing instead."""
+    data = spotify_user.get("me/player", {"additional_types": "track,episode"})
+    if not data or not data.get("item"):
+        return {"playing": False}
+    item = data["item"]
+    out = {"playing": bool(data.get("is_playing")), "device": (data.get("device") or {}).get("name"),
+           "progress_s": (data.get("progress_ms") or 0) // 1000, "shuffle": data.get("shuffle_state"),
+           "repeat": data.get("repeat_state")}
+    if item.get("type") == "track":
+        out["track"] = _track(item)
+    else:
+        out["episode"] = {"name": item["name"], "show": (item.get("show") or {}).get("name"), "uri": item["uri"]}
+    return out
+
+
+@tool()
+def get_my_liked_songs(limit: int = 30, offset: int = 0) -> dict:
+    """The user's Liked Songs on Spotify, most recently liked first."""
+    data = spotify_user.get("me/tracks", {"limit": _clamp(limit), "offset": max(0, offset), "market": SPOTIFY_MARKET})
+    return {"total": data.get("total"), "tracks": [{**_track(i["track"]), "added_at": i["added_at"]}
+                                                   for i in data["items"] if i.get("track")]}
+
+
+@tool()
+def get_my_spotify_playlists(limit: int = 50, offset: int = 0) -> dict:
+    """Playlists in the user's Spotify library (their own and followed). Pass a uri to play_spotify."""
+    data = spotify_user.get("me/playlists", {"limit": _clamp(limit), "offset": max(0, offset)})
+    return {"total": data.get("total"), "playlists": [
+        {"name": p["name"], "owner": (p.get("owner") or {}).get("display_name"), "uri": p["uri"],
+         "tracks": (p.get("tracks") or p.get("items") or {}).get("total")}
+        for p in data["items"] if p]}
+
+
+@tool()
+def get_my_followed_artists(limit: int = 50) -> dict:
+    """Artists the user follows on Spotify."""
+    data = spotify_user.get("me/following", {"type": "artist", "limit": _clamp(limit)})
+    return {"artists": [{"name": a["name"], "genres": a.get("genres", []), "uri": a["uri"]}
+                        for a in data["artists"]["items"]]}
+
+
+@tool()
+def play_spotify_tracks(
+    player_name: str,
+    uris: list[str],
+    mode: Literal["replace", "play_next", "add_to_end"] = "replace",
+) -> str:
+    """Queue several Spotify tracks (spotify: URIs or links, e.g. from get_my_top_tracks) on the group
+    containing this player, in order. mode works as in play_spotify. Up to 100 tracks."""
+    if not uris:
+        raise ValueError("uris is empty")
+    uris = uris[:100]
+    c = coordinator(player_name)
+    share = ShareLinkPlugin(c)
+    bad = [u for u in uris if not share.is_share_link(u)]
+    if bad:
+        raise ValueError(f"Not Spotify links or URIs: {bad[:3]}")
+    if mode == "replace":
+        c.clear_queue()
+    pos = int(c.get_current_track_info().get("playlist_position") or 0) if mode == "play_next" else 0
+    for i, u in enumerate(uris):
+        if mode == "play_next":
+            share.add_share_link_to_queue(u, position=pos + 1 + i)
+        else:
+            share.add_share_link_to_queue(u)
+    if mode == "replace":
+        c.play_from_queue(0)
+        return f"Playing {len(uris)} tracks in {c.group.label}"
+    return f"Queued {len(uris)} tracks ({mode}) in {c.group.label}"
+
+
+# --------------------------------------------------------------------------
 # HTTP app + auth
 # --------------------------------------------------------------------------
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(_: Request):
     return PlainTextResponse("ok")
+
+
+@mcp.custom_route("/spotify/callback", methods=["GET"])
+async def spotify_callback(request: Request):
+    return await spotify_user.handle_callback(request)
 
 
 if oauth:
@@ -706,6 +855,8 @@ class TokenAuth(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if request.url.path == "/healthz":
             return PlainTextResponse("ok")
+        if request.url.path == "/spotify/callback":  # guarded by its single-use state instead
+            return await call_next(request)
         if AUTH_TOKEN:
             header = request.headers.get("authorization", "")
             supplied = header[7:] if header.lower().startswith("bearer ") else request.query_params.get("token", "")
