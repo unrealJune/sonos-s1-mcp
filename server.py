@@ -10,6 +10,7 @@ tunnel (Cloudflare Tunnel, Tailscale Funnel, reverse proxy) — see README.md.
 
 from __future__ import annotations
 
+import functools
 import hmac
 import os
 import threading
@@ -25,7 +26,9 @@ from soco.music_library import MusicLibrary
 from soco.plugins.sharelink import ShareLinkPlugin
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
@@ -103,7 +106,7 @@ if AUTHENTIK_ISSUER:
         ),
     )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "sonos-s1",
     instructions=(
         "Controls a Sonos S1 system on the user's home network. Players are addressed "
@@ -111,11 +114,33 @@ mcp = FastMCP(
         "queue) accept any room in the group and act on the whole group. Call "
         "get_households_and_groups_and_players first if unsure of room names."
     ),
-    host=HOST,
-    port=PORT,
-    stateless_http=True,
+    version="0.1.0",
     **_auth_kwargs,
 )
+
+def tool():
+    """Register a tool whose exceptions reach the model as readable errors.
+
+    mcp 2.x replaces unexpected exception text with a generic message; our
+    errors (unknown room, missing favorite, UPnP failures) are meant for the
+    model, so re-raise them as ToolError.
+    """
+
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except ToolError:
+                raise
+            except Exception as e:
+                raise ToolError(str(e) or type(e).__name__) from e
+
+        mcp.tool()(wrapper)
+        return fn  # keep the raw function callable from other tools
+
+    return decorator
+
 
 # --------------------------------------------------------------------------
 # Discovery / lookup
@@ -180,7 +205,7 @@ def _group_desc(g) -> dict:
 # --------------------------------------------------------------------------
 # Discovery tools
 # --------------------------------------------------------------------------
-@mcp.tool()
+@tool()
 def get_households_and_groups_and_players(refresh: bool = False) -> dict:
     """List every group and player in the Sonos S1 system. Set refresh=true to re-scan the network."""
     z = zones(refresh=refresh)
@@ -193,7 +218,7 @@ def get_households_and_groups_and_players(refresh: bool = False) -> dict:
     return {"system": "S1", "groups": groups, "players": players}
 
 
-@mcp.tool()
+@tool()
 def get_now_playing(player_name: str) -> dict:
     """What is playing on the group containing this player: track, artist, album, position, and play state."""
     c = coordinator(player_name)
@@ -217,7 +242,7 @@ def get_now_playing(player_name: str) -> dict:
 # --------------------------------------------------------------------------
 # Playback
 # --------------------------------------------------------------------------
-@mcp.tool()
+@tool()
 def play(player_name: str) -> str:
     """Resume playback on the group containing this player."""
     c = coordinator(player_name)
@@ -225,7 +250,7 @@ def play(player_name: str) -> str:
     return f"Playing in {c.group.label}"
 
 
-@mcp.tool()
+@tool()
 def pause(player_name: str) -> str:
     """Pause playback on the group containing this player."""
     c = coordinator(player_name)
@@ -236,7 +261,7 @@ def pause(player_name: str) -> str:
     return f"Paused {c.group.label}"
 
 
-@mcp.tool()
+@tool()
 def pause_all() -> str:
     """Pause every group in the house."""
     any_zone = next(iter(zones().values()))
@@ -248,35 +273,35 @@ def pause_all() -> str:
     return "Paused all groups"
 
 
-@mcp.tool()
+@tool()
 def skip_to_next_track(player_name: str) -> str:
     """Skip to the next track on the group containing this player."""
     coordinator(player_name).next()
     return "Skipped forward"
 
 
-@mcp.tool()
+@tool()
 def skip_to_previous_track(player_name: str) -> str:
     """Go back to the previous track on the group containing this player."""
     coordinator(player_name).previous()
     return "Skipped back"
 
 
-@mcp.tool()
+@tool()
 def seek(player_name: str, position: str) -> str:
     """Seek within the current track. position is H:MM:SS, e.g. 0:01:30."""
     coordinator(player_name).seek(position)
     return f"Seeked to {position}"
 
 
-@mcp.tool()
+@tool()
 def get_play_modes(player_name: str) -> dict:
     """Get shuffle, repeat, and crossfade for the group containing this player."""
     c = coordinator(player_name)
     return {"shuffle": c.shuffle, "repeat": c.repeat, "crossfade": c.cross_fade}
 
 
-@mcp.tool()
+@tool()
 def set_play_modes(
     player_name: str,
     shuffle: bool | None = None,
@@ -297,14 +322,14 @@ def set_play_modes(
 # --------------------------------------------------------------------------
 # Volume
 # --------------------------------------------------------------------------
-@mcp.tool()
+@tool()
 def get_player_volume(player_name: str) -> dict:
     """Get one player's volume (0-100) and mute state."""
     p = player(player_name)
     return {"player": p.player_name, "volume": p.volume, "muted": p.mute}
 
 
-@mcp.tool()
+@tool()
 def set_player_volume(player_name: str, volume: int) -> dict:
     """Set one player's volume to an absolute level 0-100."""
     p = player(player_name)
@@ -312,7 +337,7 @@ def set_player_volume(player_name: str, volume: int) -> dict:
     return get_player_volume(player_name)
 
 
-@mcp.tool()
+@tool()
 def adjust_player_volume(player_name: str, delta: int) -> dict:
     """Change one player's volume by delta (e.g. +5 or -10)."""
     p = player(player_name)
@@ -320,21 +345,21 @@ def adjust_player_volume(player_name: str, delta: int) -> dict:
     return get_player_volume(player_name)
 
 
-@mcp.tool()
+@tool()
 def set_player_mute(player_name: str, muted: bool) -> dict:
     """Mute or unmute one player."""
     player(player_name).mute = muted
     return get_player_volume(player_name)
 
 
-@mcp.tool()
+@tool()
 def get_group_volume(player_name: str) -> dict:
     """Get the group volume (0-100) and mute state for the group containing this player."""
     g = player(player_name).group
     return {"group": g.label, "volume": g.volume, "muted": g.mute}
 
 
-@mcp.tool()
+@tool()
 def set_group_volume(player_name: str, volume: int) -> dict:
     """Set the group volume (0-100), keeping relative levels between rooms."""
     g = player(player_name).group
@@ -342,7 +367,7 @@ def set_group_volume(player_name: str, volume: int) -> dict:
     return get_group_volume(player_name)
 
 
-@mcp.tool()
+@tool()
 def adjust_group_volume(player_name: str, delta: int) -> dict:
     """Change the group volume by delta (e.g. +5 or -10)."""
     g = player(player_name).group
@@ -350,7 +375,7 @@ def adjust_group_volume(player_name: str, delta: int) -> dict:
     return get_group_volume(player_name)
 
 
-@mcp.tool()
+@tool()
 def set_group_mute(player_name: str, muted: bool) -> dict:
     """Mute or unmute the whole group containing this player."""
     g = player(player_name).group
@@ -361,7 +386,7 @@ def set_group_mute(player_name: str, muted: bool) -> dict:
 # --------------------------------------------------------------------------
 # Grouping
 # --------------------------------------------------------------------------
-@mcp.tool()
+@tool()
 def add_players_to_group(target_player: str, players_to_add: list[str]) -> dict:
     """Join players_to_add into the group that target_player is in."""
     c = coordinator(target_player)
@@ -373,7 +398,7 @@ def add_players_to_group(target_player: str, players_to_add: list[str]) -> dict:
     return _group_desc(player(target_player).group)
 
 
-@mcp.tool()
+@tool()
 def remove_players_from_group(players: list[str]) -> str:
     """Take the given players out of their groups so each plays on its own."""
     for name in players:
@@ -381,7 +406,7 @@ def remove_players_from_group(players: list[str]) -> str:
     return f"Ungrouped: {', '.join(players)}"
 
 
-@mcp.tool()
+@tool()
 def group_all_players(target_player: str) -> dict:
     """Party mode: join every player in the house into target_player's group."""
     player(target_player).partymode()
@@ -396,14 +421,14 @@ def _favorites(c: SoCo):
     return list(MusicLibrary(c).get_sonos_favorites(complete_result=True))
 
 
-@mcp.tool()
+@tool()
 def get_favorites(player_name: str | None = None) -> list[str]:
     """List the household's Sonos Favorites by title."""
     c = player(player_name) if player_name else next(iter(zones().values()))
     return [f.title for f in _favorites(c)]
 
 
-@mcp.tool()
+@tool()
 def play_favorite(player_name: str, favorite: str) -> str:
     """Play a Sonos Favorite (by title, case-insensitive, partial match ok) on the group containing this player."""
     c = coordinator(player_name)
@@ -424,14 +449,14 @@ def play_favorite(player_name: str, favorite: str) -> str:
     return f"Playing '{match.title}' in {c.group.label}"
 
 
-@mcp.tool()
+@tool()
 def get_playlists() -> list[str]:
     """List Sonos playlists saved in the S1 system."""
     any_zone = next(iter(zones().values()))
     return [p.title for p in any_zone.get_sonos_playlists(complete_result=True)]
 
 
-@mcp.tool()
+@tool()
 def play_playlist(player_name: str, playlist: str, shuffle: bool = False) -> str:
     """Replace the queue with a saved Sonos playlist and play it."""
     c = coordinator(player_name)
@@ -449,7 +474,7 @@ def play_playlist(player_name: str, playlist: str, shuffle: bool = False) -> str
     return f"Playing playlist '{match.title}' in {c.group.label}"
 
 
-@mcp.tool()
+@tool()
 def get_queue(player_name: str, limit: int = 50) -> list[dict]:
     """Show the play queue for the group containing this player."""
     c = coordinator(player_name)
@@ -459,21 +484,21 @@ def get_queue(player_name: str, limit: int = 50) -> list[dict]:
     ]
 
 
-@mcp.tool()
+@tool()
 def play_from_queue(player_name: str, index: int) -> str:
     """Start playing the queue at the given 0-based index."""
     coordinator(player_name).play_from_queue(index)
     return f"Playing queue item {index}"
 
 
-@mcp.tool()
+@tool()
 def remove_from_queue(player_name: str, index: int) -> str:
     """Remove the queue item at the given 0-based index."""
     coordinator(player_name).remove_from_queue(index)
     return f"Removed queue item {index}"
 
 
-@mcp.tool()
+@tool()
 def clear_queue(player_name: str) -> str:
     """Empty the play queue for the group containing this player."""
     coordinator(player_name).clear_queue()
@@ -483,7 +508,7 @@ def clear_queue(player_name: str) -> str:
 # --------------------------------------------------------------------------
 # Inputs, sound settings, sleep timer, alarms
 # --------------------------------------------------------------------------
-@mcp.tool()
+@tool()
 def switch_to_tv(player_name: str) -> str:
     """Switch a home theater player (Playbar, Beam, Playbase...) to its TV input."""
     p = player(player_name)
@@ -491,7 +516,7 @@ def switch_to_tv(player_name: str) -> str:
     return f"{p.player_name} switched to TV"
 
 
-@mcp.tool()
+@tool()
 def switch_to_line_in(player_name: str) -> str:
     """Switch to the line-in input of a player that has one (Play:5, Connect, Port...)."""
     p = player(player_name)
@@ -499,14 +524,14 @@ def switch_to_line_in(player_name: str) -> str:
     return f"{p.player_name} switched to line-in"
 
 
-@mcp.tool()
+@tool()
 def get_night_sound_and_speech_enhancement(player_name: str) -> dict:
     """Get night sound and speech enhancement on a home theater player."""
     p = player(player_name)
     return {"player": p.player_name, "night_sound": p.night_mode, "speech_enhancement": p.dialog_mode}
 
 
-@mcp.tool()
+@tool()
 def set_night_sound_and_speech_enhancement(
     player_name: str, night_sound: bool | None = None, speech_enhancement: bool | None = None
 ) -> dict:
@@ -519,14 +544,14 @@ def set_night_sound_and_speech_enhancement(
     return get_night_sound_and_speech_enhancement(player_name)
 
 
-@mcp.tool()
+@tool()
 def get_eq(player_name: str) -> dict:
     """Get bass, treble (-10..10) and loudness for a player."""
     p = player(player_name)
     return {"player": p.player_name, "bass": p.bass, "treble": p.treble, "loudness": p.loudness}
 
 
-@mcp.tool()
+@tool()
 def set_eq(player_name: str, bass: int | None = None, treble: int | None = None, loudness: bool | None = None) -> dict:
     """Set bass and/or treble (-10..10) and/or loudness for a player."""
     p = player(player_name)
@@ -539,13 +564,13 @@ def set_eq(player_name: str, bass: int | None = None, treble: int | None = None,
     return get_eq(player_name)
 
 
-@mcp.tool()
+@tool()
 def get_sleep_timer(player_name: str) -> dict:
     """Seconds remaining on the group's sleep timer (null if none)."""
     return {"seconds_remaining": coordinator(player_name).get_sleep_timer()}
 
 
-@mcp.tool()
+@tool()
 def set_sleep_timer(player_name: str, minutes: int | None) -> str:
     """Set the group's sleep timer in minutes, or null to cancel it."""
     c = coordinator(player_name)
@@ -553,7 +578,7 @@ def set_sleep_timer(player_name: str, minutes: int | None) -> str:
     return f"Sleep timer {'set to ' + str(minutes) + ' min' if minutes else 'cancelled'} for {c.group.label}"
 
 
-@mcp.tool()
+@tool()
 def list_alarms() -> list[dict]:
     """List alarms configured in the S1 system."""
     from soco.alarms import get_alarms
@@ -606,7 +631,7 @@ def _artists(item: dict) -> str:
     return ", ".join(a["name"] for a in item.get("artists", []))
 
 
-@mcp.tool()
+@tool()
 def search_spotify(
     query: str,
     type: Literal["track", "album", "artist", "playlist"] = "track",
@@ -629,7 +654,7 @@ def search_spotify(
     return out
 
 
-@mcp.tool()
+@tool()
 def play_spotify(
     player_name: str,
     uri: str,
@@ -693,7 +718,13 @@ class TokenAuth(BaseHTTPMiddleware):
 def main() -> None:
     import uvicorn
 
-    app = mcp.streamable_http_app()
+    app = mcp.streamable_http_app(
+        stateless_http=True,
+        host=HOST,
+        # Auth (OAuth / bearer) is the access control. DNS-rebinding protection
+        # would 421 requests arriving via the public hostname or k8s probes.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
     if AUTHENTIK_ISSUER:
         print(f"OAuth via Authentik: {AUTHENTIK_ISSUER}/ (resource {PUBLIC_URL}/mcp)")
     else:
