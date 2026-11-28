@@ -1,7 +1,7 @@
 sonos-s1-mcp is running.
 
 MCP endpoint: {{ if .Values.publicUrl }}{{ .Values.publicUrl }}/mcp{{ else }}http://{{ include "sonos-s1-mcp.fullname" . }}:{{ .Values.service.port }}/mcp (set publicUrl for claude.ai){{ end }}
-Auth: {{ if .Values.authentik.issuer }}Authentik OAuth ({{ .Values.authentik.issuer }}){{ else if or .Values.existingSecret .Values.secretEnv }}static bearer token{{ else }}NONE — anyone who can reach the service controls your speakers{{ end }}
+Auth: {{ if .Values.oidc.issuer }}OAuth server with dynamic client registration; login via {{ .Values.oidc.issuer }}{{ else if or .Values.existingSecret .Values.secretEnv }}static bearer token{{ else }}NONE — anyone who can reach the service controls your speakers{{ end }}
 {{- if and (not .Values.hostNetwork) (not .Values.sonos.hosts) }}
 
 WARNING: hostNetwork is off and sonos.hosts is empty, so discovery will almost certainly fail.

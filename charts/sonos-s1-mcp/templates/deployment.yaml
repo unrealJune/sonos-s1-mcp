@@ -1,5 +1,8 @@
-{{- if and .Values.authentik.issuer (not .Values.publicUrl) }}
-{{- fail "publicUrl is required when authentik.issuer is set" }}
+{{- if and .Values.oidc.issuer (not .Values.publicUrl) }}
+{{- fail "publicUrl is required when oidc.issuer is set" }}
+{{- end }}
+{{- if and .Values.oidc.issuer (not .Values.oidc.clientId) }}
+{{- fail "oidc.clientId is required when oidc.issuer is set" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -60,21 +63,30 @@ spec:
               value: {{ .Values.sonos.cacheTtl | quote }}
             - name: PUBLIC_URL
               value: {{ .Values.publicUrl | quote }}
-            - name: AUTHENTIK_ISSUER
-              value: {{ .Values.authentik.issuer | quote }}
-            - name: AUTHENTIK_CLIENT_ID
-              value: {{ .Values.authentik.clientId | quote }}
-            - name: REQUIRED_SCOPES
-              value: {{ .Values.authentik.requiredScopes | quote }}
+            - name: OIDC_ISSUER
+              value: {{ .Values.oidc.issuer | quote }}
+            - name: OIDC_CLIENT_ID
+              value: {{ .Values.oidc.clientId | quote }}
+            - name: OIDC_ALLOWED_GROUPS
+              value: {{ join "," .Values.oidc.allowedGroups | quote }}
+            - name: ALLOWED_REDIRECT_HOSTS
+              value: {{ join "," .Values.oidc.allowedRedirectHosts | quote }}
+            - name: DATA_DIR
+              value: /data
             - name: SPOTIFY_MARKET
               value: {{ .Values.spotify.market | quote }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if or .Values.existingSecret .Values.secretEnv }}
+          {{- if or .Values.existingSecret .Values.secretEnv .Values.extraEnvFrom }}
           envFrom:
+            {{- if or .Values.existingSecret .Values.secretEnv }}
             - secretRef:
                 name: {{ include "sonos-s1-mcp.secretName" . }}
+            {{- end }}
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           readinessProbe:
             httpGet:
@@ -90,9 +102,18 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: data
+              mountPath: /data
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "sonos-s1-mcp.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

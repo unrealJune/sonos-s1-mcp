@@ -6,3 +6,8 @@ services:
     # SONOS_HOSTS you can drop this and publish 8080 instead.
     network_mode: host
     env_file: .env
+    volumes:
+      - data:/data
+
+volumes:
+  data:
