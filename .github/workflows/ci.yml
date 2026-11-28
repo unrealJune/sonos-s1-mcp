@@ -20,7 +20,7 @@ jobs:
       - uses: azure/setup-helm@v5
       - run: |
           helm lint charts/sonos-s1-mcp
-          helm lint charts/sonos-s1-mcp --set authentik.issuer=https://a/application/o/x,publicUrl=https://s,hostNetwork=true,ingress.enabled=true,secretEnv.MCP_AUTH_TOKEN=x
+          helm lint charts/sonos-s1-mcp --set oidc.issuer=https://a/application/o/x/,oidc.clientId=c,publicUrl=https://s,hostNetwork=true,ingress.enabled=true,secretEnv.MCP_AUTH_TOKEN=x
 
   image:
     runs-on: ubuntu-latest

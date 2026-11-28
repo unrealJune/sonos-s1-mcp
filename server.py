@@ -17,21 +17,20 @@ import threading
 import time
 from typing import Literal
 
-import anyio
 import httpx
-import jwt
 import soco
 from soco import SoCo
 from soco.music_library import MusicLibrary
 from soco.plugins.sharelink import ShareLinkPlugin
-from mcp.server.auth.provider import AccessToken, TokenVerifier
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
+
+from oauth import SCOPE, OIDCAuthServer
 
 # --------------------------------------------------------------------------
 # Config
@@ -43,66 +42,55 @@ CACHE_TTL = int(os.environ.get("SONOS_CACHE_TTL", "300"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 
-# Authentik OAuth (recommended). Issuer looks like
-# https://auth.example.com/application/o/sonos-s1/
-AUTHENTIK_ISSUER = os.environ.get("AUTHENTIK_ISSUER", "").rstrip("/")
-AUTHENTIK_CLIENT_ID = os.environ.get("AUTHENTIK_CLIENT_ID", "")
+# OAuth: this server is its own authorization server (with dynamic client
+# registration, which claude.ai needs) and delegates login to an OIDC provider
+# such as Authentik. See oauth.py.
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")  # e.g. https://sonos.example.com
-REQUIRED_SCOPES = [s for s in os.environ.get("REQUIRED_SCOPES", "").split() if s]
+OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "")  # e.g. https://auth.example.com/application/o/sonos-s1/
+OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")
+OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
+OIDC_ALLOWED_GROUPS = [g.strip() for g in os.environ.get("OIDC_ALLOWED_GROUPS", "").split(",") if g.strip()]
+ALLOWED_REDIRECT_HOSTS = [
+    h.strip()
+    for h in os.environ.get("ALLOWED_REDIRECT_HOSTS", "claude.ai,claude.com,localhost,127.0.0.1").split(",")
+    if h.strip()
+]
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
 # Spotify Web API app credentials (search only; playback goes through Sonos).
 SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 SPOTIFY_MARKET = os.environ.get("SPOTIFY_MARKET", "US")
 
-
-class AuthentikVerifier(TokenVerifier):
-    """Validates Authentik-issued JWT access tokens; also accepts MCP_AUTH_TOKEN
-    as a static bearer token for clients like Claude Code."""
-
-    def __init__(self) -> None:
-        self._jwks = jwt.PyJWKClient(f"{AUTHENTIK_ISSUER}/jwks/", cache_keys=True)
-
-    def _verify(self, token: str) -> AccessToken | None:
-        if AUTH_TOKEN and hmac.compare_digest(token.encode(), AUTH_TOKEN.encode()):
-            return AccessToken(token=token, client_id="static-token", scopes=REQUIRED_SCOPES)
-        try:
-            key = self._jwks.get_signing_key_from_jwt(token).key
-            claims = jwt.decode(
-                token,
-                key,
-                algorithms=["RS256", "ES256"],
-                issuer=f"{AUTHENTIK_ISSUER}/",
-                audience=AUTHENTIK_CLIENT_ID or None,
-                options={"verify_aud": bool(AUTHENTIK_CLIENT_ID)},
-            )
-        except Exception:
-            return None
-        scopes = claims.get("scope", "").split()
-        if any(s not in scopes for s in REQUIRED_SCOPES):
-            return None
-        return AccessToken(
-            token=token,
-            client_id=claims.get("azp") or claims.get("aud") or "",
-            scopes=scopes,
-            expires_at=claims.get("exp"),
-        )
-
-    async def verify_token(self, token: str) -> AccessToken | None:
-        return await anyio.to_thread.run_sync(self._verify, token)
-
-
+oauth: OIDCAuthServer | None = None
 _auth_kwargs = {}
-if AUTHENTIK_ISSUER:
-    if not PUBLIC_URL:
-        raise SystemExit("PUBLIC_URL is required when AUTHENTIK_ISSUER is set")
+if OIDC_ISSUER:
+    missing = [n for n in ("PUBLIC_URL", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET") if not os.environ.get(n)]
+    if missing:
+        raise SystemExit(f"OIDC_ISSUER is set but {', '.join(missing)} missing")
+    oauth = OIDCAuthServer(
+        public_url=PUBLIC_URL,
+        db_path=f"{DATA_DIR}/oauth.db",
+        oidc_issuer=OIDC_ISSUER,
+        oidc_client_id=OIDC_CLIENT_ID,
+        oidc_client_secret=OIDC_CLIENT_SECRET,
+        allowed_groups=OIDC_ALLOWED_GROUPS,
+        allowed_redirect_hosts=ALLOWED_REDIRECT_HOSTS,
+        static_token=AUTH_TOKEN,
+    )
     _auth_kwargs = dict(
-        token_verifier=AuthentikVerifier(),
+        auth_server_provider=oauth,
         auth=AuthSettings(
-            issuer_url=f"{AUTHENTIK_ISSUER}/",
+            issuer_url=PUBLIC_URL,
             resource_server_url=f"{PUBLIC_URL}/mcp",
-            required_scopes=REQUIRED_SCOPES or None,
-            validate_token_resource=False,  # Authentik puts client_id in aud; verified above
+            client_registration_options=ClientRegistrationOptions(
+                enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]
+            ),
+            revocation_options=RevocationOptions(enabled=True),
+            required_scopes=[SCOPE],
+            # Every token here is issued by this server for this server, and
+            # clients may omit the optional `resource` parameter.
+            validate_token_resource=False,
         ),
     )
 
@@ -114,7 +102,7 @@ mcp = MCPServer(
         "queue) accept any room in the group and act on the whole group. Call "
         "get_households_and_groups_and_players first if unsure of room names."
     ),
-    version="0.1.0",
+    version=os.environ.get("APP_VERSION", "dev"),
     **_auth_kwargs,
 )
 
@@ -697,8 +685,19 @@ async def healthz(_: Request):
     return PlainTextResponse("ok")
 
 
+if oauth:
+
+    @mcp.custom_route("/oauth/callback", methods=["GET"])
+    async def oauth_callback(request: Request):
+        return await oauth.handle_callback(request)
+
+    @mcp.custom_route("/oauth/consent", methods=["POST"])
+    async def oauth_consent(request: Request):
+        return await oauth.handle_consent(request)
+
+
 class TokenAuth(BaseHTTPMiddleware):
-    """Static-token mode (used only when AUTHENTIK_ISSUER is unset). Accept `Authorization: Bearer <token>` or `?token=<token>`.
+    """Static-token mode (used only when OIDC_ISSUER is unset). Accept `Authorization: Bearer <token>` or `?token=<token>`.
 
     claude.ai custom connectors can't send static headers, so the query-param
     form lets you paste a URL like https://sonos.example.com/mcp?token=...
@@ -725,8 +724,8 @@ def main() -> None:
         # would 421 requests arriving via the public hostname or k8s probes.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    if AUTHENTIK_ISSUER:
-        print(f"OAuth via Authentik: {AUTHENTIK_ISSUER}/ (resource {PUBLIC_URL}/mcp)")
+    if oauth:
+        print(f"OAuth server at {PUBLIC_URL} (login via {OIDC_ISSUER}, groups {OIDC_ALLOWED_GROUPS or 'any'})")
     else:
         if not AUTH_TOKEN:
             print("WARNING: no auth configured — anyone who can reach this server can control your speakers.")

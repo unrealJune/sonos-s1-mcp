@@ -48,14 +48,24 @@ curl -s -X POST "localhost:$PORT/mcp" -H "Host: sonos.example.com" -H "Authoriza
 rpc smoke '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_households_and_groups_and_players","arguments":{}}}' \
   | grep -q "No Sonos players found" || { echo "expected clean no-speakers error"; exit 1; }
 
-echo "== oauth mode"
-start -e MCP_AUTH_TOKEN=smoke -e PUBLIC_URL=https://sonos.example.com \
-  -e AUTHENTIK_ISSUER=https://auth.example.com/application/o/sonos-s1
-curl -s -i -X POST "localhost:$PORT/mcp" | grep -qi 'resource_metadata="https://sonos.example.com/.well-known/oauth-protected-resource/mcp"' \
-  || { echo "missing WWW-Authenticate resource_metadata"; exit 1; }
-curl -s "localhost:$PORT/.well-known/oauth-protected-resource/mcp" \
-  | grep -q '"authorization_servers":\["https://auth.example.com/application/o/sonos-s1/"\]' \
-  || { echo "bad protected resource metadata"; exit 1; }
-rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q '"tools"' || { echo "static token rejected in oauth mode"; exit 1; }
+echo "== oauth mode (fake OIDC provider)"
+NET="smoke-net-$$"
+IDP="smoke-idp-$$"
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+cleanup_oauth() { docker rm -f "$IDP" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; }
+trap 'cleanup; cleanup_oauth' EXIT
+docker network create "$NET" >/dev/null
+for expect in allowed denied; do
+  groups=$([[ $expect == allowed ]] && echo "authentik Admins,others" || echo "others")
+  docker rm -f "$IDP" >/dev/null 2>&1 || true
+  docker run -d --name "$IDP" --network "$NET" -p 19000:9000 -v "$HERE/tests:/t:ro" \
+    -e PUBLIC=http://localhost:19000 -e INTERNAL="http://$IDP:9000" -e GROUPS="$groups" \
+    --entrypoint python "$IMAGE" /t/fake_oidc.py >/dev/null
+  start --network "$NET" -e MCP_AUTH_TOKEN=smoke -e PUBLIC_URL="http://localhost:$PORT" \
+    -e OIDC_ISSUER="http://$IDP:9000/" -e OIDC_CLIENT_ID=upstream-client -e OIDC_CLIENT_SECRET=upstream-secret \
+    -e OIDC_ALLOWED_GROUPS="authentik Admins" -e DATA_DIR=/tmp
+  rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q '"tools"' || { echo "static token rejected in oauth mode"; exit 1; }
+  python3 "$HERE/tests/oauth_e2e.py" "http://localhost:$PORT" "$expect" || { docker logs "$NAME"; exit 1; }
+done
 
 echo "smoke test passed"

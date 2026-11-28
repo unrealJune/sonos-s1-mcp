@@ -19,19 +19,34 @@ sonos:
   discoveryTimeout: 5
   cacheTtl: 300
 
-# Public HTTPS URL that Claude reaches (no trailing /mcp).
+# Public HTTPS URL that Claude reaches (no trailing /mcp). Also the OAuth
+# issuer: this server is its own authorization server.
 publicUrl: ""
 
-authentik:
-  # e.g. https://auth.example.com/application/o/sonos-s1
+# Login for the OAuth flow is delegated to an OIDC provider (e.g. Authentik).
+# The client secret goes in the Secret as OIDC_CLIENT_SECRET.
+oidc:
+  # e.g. https://auth.example.com/application/o/sonos-s1/
   issuer: ""
   clientId: ""
-  requiredScopes: ""
+  # Users must be in at least one of these groups (groups claim). Empty = any.
+  allowedGroups: []
+  # Hosts dynamic client registration accepts as redirect targets.
+  allowedRedirectHosts: [claude.ai, claude.com, localhost, 127.0.0.1]
+
+# OAuth clients and tokens (SQLite). Without persistence, a restart signs
+# every client out.
+persistence:
+  enabled: true
+  storageClass: ""
+  size: 1Gi
+  accessMode: ReadWriteOnce
 
 spotify:
   market: US
 
-# Secret env vars: MCP_AUTH_TOKEN, SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET.
+# Secret env vars: OIDC_CLIENT_SECRET, MCP_AUTH_TOKEN, SPOTIFY_CLIENT_ID,
+# SPOTIFY_CLIENT_SECRET.
 # Prefer existingSecret; otherwise the chart creates one from secretEnv.
 existingSecret: ""
 secretEnv: {}
@@ -40,6 +55,10 @@ secretEnv: {}
 #  SPOTIFY_CLIENT_SECRET: ""
 
 extraEnv: []
+
+# Extra envFrom sources, e.g. an optional Secret holding Spotify credentials:
+#   - secretRef: {name: sonos-spotify, optional: true}
+extraEnvFrom: []
 
 service:
   type: ClusterIP
@@ -73,6 +92,7 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65534
   runAsGroup: 65534
+  fsGroup: 65534
   seccompProfile:
     type: RuntimeDefault
 
