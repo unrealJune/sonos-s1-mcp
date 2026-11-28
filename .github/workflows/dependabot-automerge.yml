@@ -3,8 +3,14 @@ name: Dependabot auto-merge
 # Enables auto-merge on every Dependabot PR (patch, minor, and major).
 # PRs only merge once the required `ci-ok` check passes.
 #
-# GitHub sometimes drops auto-merge when sibling PRs land, and merges made with
-# GITHUB_TOKEN don't trigger new runs, so an hourly sweep re-arms open PRs.
+# GitHub sometimes drops auto-merge when sibling PRs land, so an hourly sweep
+# re-arms open PRs.
+#
+# AUTOMERGE_TOKEN (fine-grained PAT for this repo: Contents, Pull requests and
+# Workflows read/write) must be set as BOTH an Actions secret and a Dependabot
+# secret. The built-in GITHUB_TOKEN can't merge PRs that touch
+# .github/workflows/ (every github-actions bump), and its merges don't trigger
+# the Release workflow. Without the secret, this falls back to GITHUB_TOKEN.
 on:
   pull_request:
   schedule:
@@ -29,7 +35,7 @@ jobs:
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN || secrets.GITHUB_TOKEN }}
 
   sweep:
     if: github.event_name != 'pull_request'
@@ -37,7 +43,7 @@ jobs:
     steps:
       - name: Re-arm auto-merge on open Dependabot PRs
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           gh pr list -R "$REPO" --author "app/dependabot" --state open \

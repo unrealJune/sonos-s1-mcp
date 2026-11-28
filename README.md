@@ -96,6 +96,7 @@ Playback goes through the Spotify account that's **linked in your Sonos S1 app**
 
 - `scripts/smoke.sh <image>` checks health, 401s, OAuth metadata, and tool listing. CI runs it on every PR.
 - Dependabot opens weekly PRs for pip, the Docker base image, and GitHub Actions. Every update (patch, minor, and major) gets auto-merge, and it merges only after the required `ci-ok` check passes. An hourly sweep re-arms any PR that GitHub dropped auto-merge on.
+- Auto-merging GitHub Actions bumps needs an `AUTOMERGE_TOKEN` secret, because the built-in token can't merge workflow-file changes. Create a fine-grained PAT scoped to this repo with **Contents**, **Pull requests**, and **Workflows** set to read/write. Add it as both an Actions secret and a Dependabot secret.
 - To release, push a `vX.Y.Z` tag. That publishes the versioned image and the chart.
 
 ## Caveats
