@@ -35,6 +35,16 @@ expect_code 401 -X POST "localhost:$PORT/mcp" -H "Authorization: Bearer wrong"
 count=$(rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["result"]["tools"]))')
 echo "tools: $count"
 [[ "$count" -ge 40 ]] || { echo "expected >= 40 tools"; exit 1; }
+rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c '
+import sys, json
+tools = {t["name"]: t for t in json.load(sys.stdin)["result"]["tools"]}
+props = tools["set_play_modes"]["inputSchema"]["properties"]
+assert {"player_name", "shuffle", "repeat", "crossfade"} <= set(props), props
+assert tools["set_play_modes"]["inputSchema"]["required"] == ["player_name"]
+' || { echo "tool input schema wrong"; exit 1; }
+curl -s -X POST "localhost:$PORT/mcp" -H "Host: sonos.example.com" -H "Authorization: Bearer smoke" \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q '"tools"' || { echo "public Host header rejected"; exit 1; }
 rpc smoke '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_households_and_groups_and_players","arguments":{}}}' \
   | grep -q "No Sonos players found" || { echo "expected clean no-speakers error"; exit 1; }
 
