@@ -89,7 +89,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v5
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - name: Push chart to GHCR
         run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
