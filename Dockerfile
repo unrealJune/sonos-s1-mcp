@@ -10,7 +10,7 @@ ENV APP_VERSION=$APP_VERSION \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
-COPY server.py oauth.py ./
+COPY server.py oauth.py spotify_user.py ./
 RUN mkdir -p /data && chown 65534:65534 /data
 
 LABEL org.opencontainers.image.title="sonos-s1-mcp" \

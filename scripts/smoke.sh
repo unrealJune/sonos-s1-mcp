@@ -34,7 +34,7 @@ expect_code 401 -X POST "localhost:$PORT/mcp"
 expect_code 401 -X POST "localhost:$PORT/mcp" -H "Authorization: Bearer wrong"
 count=$(rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["result"]["tools"]))')
 echo "tools: $count"
-[[ "$count" -ge 40 ]] || { echo "expected >= 40 tools"; exit 1; }
+[[ "$count" -ge 50 ]] || { echo "expected >= 50 tools"; exit 1; }
 rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c '
 import sys, json
 tools = {t["name"]: t for t in json.load(sys.stdin)["result"]["tools"]}
@@ -48,10 +48,25 @@ curl -s -X POST "localhost:$PORT/mcp" -H "Host: sonos.example.com" -H "Authoriza
 rpc smoke '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_households_and_groups_and_players","arguments":{}}}' \
   | grep -q "No Sonos players found" || { echo "expected clean no-speakers error"; exit 1; }
 
+echo "== spotify account link (fake Spotify)"
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+SNET="smoke-snet-$$"
+SP="smoke-spotify-$$"
+cleanup_sp() { docker rm -f "$SP" >/dev/null 2>&1 || true; docker network rm "$SNET" >/dev/null 2>&1 || true; }
+trap 'cleanup; cleanup_sp' EXIT
+docker network create "$SNET" >/dev/null
+docker run -d --name "$SP" --network "$SNET" -p 19100:9100 -v "$HERE/tests:/t:ro" \
+  --entrypoint python "$IMAGE" /t/fake_spotify.py >/dev/null
+start --network "$SNET" -e MCP_AUTH_TOKEN=smoke -e PUBLIC_URL="http://localhost:$PORT" -e DATA_DIR=/tmp \
+  -e SPOTIFY_CLIENT_ID=sp-client -e SPOTIFY_CLIENT_SECRET=sp-secret \
+  -e SPOTIFY_ACCOUNTS_URL="http://$SP:9100" -e SPOTIFY_API_URL="http://$SP:9100/v1"
+python3 "$HERE/tests/spotify_e2e.py" "http://localhost:$PORT" smoke "http://$SP:9100" "http://localhost:19100" \
+  || { docker logs "$NAME"; exit 1; }
+cleanup_sp
+
 echo "== oauth mode (fake OIDC provider)"
 NET="smoke-net-$$"
 IDP="smoke-idp-$$"
-HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cleanup_oauth() { docker rm -f "$IDP" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; }
 trap 'cleanup; cleanup_oauth' EXIT
 docker network create "$NET" >/dev/null

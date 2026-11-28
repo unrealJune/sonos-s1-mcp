@@ -2,7 +2,7 @@
 
 A self-hosted remote MCP connector for **Sonos S1** systems. The official Sonos connector works through the Sonos cloud, and that cloud only supports S2. This server talks to your speakers directly over the local UPnP API (via [SoCo](https://github.com/SoCo/SoCo)), so it has to run on the same LAN as your speakers.
 
-Tool names follow the official connector's where possible (`get_households_and_groups_and_players`, `get_now_playing`, `adjust_group_volume`, `add_players_to_group`, …). There are 40 tools in total:
+Tool names follow the official connector's where possible (`get_households_and_groups_and_players`, `get_now_playing`, `adjust_group_volume`, `add_players_to_group`, …). There are 50 tools in total:
 
 | Area | Tools |
 |---|---|
@@ -11,7 +11,8 @@ Tool names follow the official connector's where possible (`get_households_and_g
 | Volume | `get/set/adjust_player_volume`, `set_player_mute`, `get/set/adjust_group_volume`, `set_group_mute` |
 | Grouping | `add_players_to_group`, `remove_players_from_group`, `group_all_players` |
 | Library | `get_favorites`, `play_favorite`, `get_playlists`, `play_playlist`, `get_queue`, `play_from_queue`, `remove_from_queue`, `clear_queue` |
-| Spotify | `search_spotify`, `play_spotify` |
+| Spotify | `search_spotify`, `play_spotify`, `play_spotify_tracks` |
+| Your Spotify (read-only) | `connect_spotify_account`, `disconnect_spotify_account`, `get_my_top_tracks`, `get_my_top_artists`, `get_my_recently_played`, `get_my_spotify_playback`, `get_my_liked_songs`, `get_my_spotify_playlists`, `get_my_followed_artists` |
 | Home theater / sound | `switch_to_tv`, `switch_to_line_in`, `get/set_night_sound_and_speech_enhancement`, `get_eq`, `set_eq` |
 | Misc | `get_sleep_timer`, `set_sleep_timer`, `list_alarms` |
 
@@ -106,9 +107,19 @@ Playback goes through the Spotify account that's **linked in your Sonos S1 app**
 
 Without those keys, you can still paste Spotify links into `play_spotify`.
 
+### Your listening (optional)
+
+The `get_my_*` tools show Claude your Spotify listening: top tracks and artists over 4 weeks, 6 months or all time (the 4-week list is the closest the API gets to On Repeat, which Spotify doesn't expose), recently played, current playback, Liked Songs, playlists, and followed artists. `play_spotify_tracks` queues any of those on the speakers. Access is read-only, and one Spotify account is linked per server.
+
+1. In the Spotify app's **Settings**, add the redirect URI `<PUBLIC_URL>/spotify/callback`, e.g. `https://sonos.example.com/spotify/callback`.
+2. While the app is in development mode, only accounts listed under **User Management** can link (the app owner's own account is allowed already).
+3. Ask Claude to connect your Spotify. `connect_spotify_account` returns a one-time login link, valid for 15 minutes. Open it and approve.
+
+The refresh token is stored in `DATA_DIR/spotify_user.json`, so keep `DATA_DIR` on a persistent volume. To unlink, use `disconnect_spotify_account`, and remove the app at <https://www.spotify.com/account/apps/>.
+
 ## Development
 
-- `scripts/smoke.sh <image>` checks health, 401s, and tool listing, then runs the whole OAuth flow (`tests/oauth_e2e.py`) against a fake OIDC provider (`tests/fake_oidc.py`). That covers registration, login, the group gate, consent, PKCE, refresh rotation, and revocation. CI runs it on every PR.
+- `scripts/smoke.sh <image>` checks health, 401s, and tool listing, then runs the whole OAuth flow (`tests/oauth_e2e.py`) against a fake OIDC provider (`tests/fake_oidc.py`), and the Spotify account link (`tests/spotify_e2e.py`) against a fake Spotify. That covers registration, login, the group gate, consent, PKCE, refresh rotation, and revocation. CI runs it on every PR.
 - Dependabot opens weekly PRs for pip, the Docker base image, and GitHub Actions. Every update (patch, minor, and major) gets auto-merge, and it merges only after the required `ci-ok` check passes. An hourly sweep re-arms any PR that GitHub dropped auto-merge on.
 - Auto-merging GitHub Actions bumps needs an `AUTOMERGE_TOKEN` secret, because the built-in token can't merge workflow-file changes. Create a fine-grained PAT scoped to this repo with **Contents**, **Pull requests**, and **Workflows** set to read/write. Add it as both an Actions secret and a Dependabot secret.
 - **Releases are automatic.** Every push to `main` that changes something shippable gets the next version from [`scripts/next-version.sh`](scripts/next-version.sh): `feat:` bumps the minor version, `type!:` or `BREAKING CHANGE` bumps the major version (the minor while on 0.x), and anything else (fixes, Dependabot bumps) bumps the patch. The run tags `vX.Y.Z`, creates a GitHub release, and publishes the image and chart. Changes only to CI, docs, or scripts don't release. A nightly run picks up merges that didn't trigger `push`.
