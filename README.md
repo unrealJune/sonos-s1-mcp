@@ -101,6 +101,6 @@ Playback goes through the Spotify account that's **linked in your Sonos S1 app**
 
 ## Caveats
 
-- So far it has been tested only for startup, auth, OAuth metadata, and tool listing. It has **not** been tested against real S1 speakers or a live Authentik yet. Expect a round of fixes the first time you run it at home.
-- Some MCP clients look up OAuth metadata at `https://auth.example.com/.well-known/oauth-authorization-server/application/o/sonos-s1/` (RFC 8414 path insertion), and Authentik doesn't serve that path. If claude.ai can't find the authorization server, add a rewrite on your proxy from that path to `/application/o/sonos-s1/.well-known/openid-configuration`.
+- Verified against a live S1 household (stereo pair, sub, Play:3, Connect) and Authentik. The OAuth login itself has only been exercised up to the metadata and JWKS, not a full claude.ai login.
+- Authentik serves authorization-server metadata at the RFC 8414 path-insertion URL (`/.well-known/oauth-authorization-server/application/o/<slug>/`) as well as the OIDC path, so MCP clients discover it without proxy rewrites. This was verified on Authentik 2026.8.
 - Spotify share-link playback depends on SoCo matching your linked Spotify account. If adding to the queue fails with a UPnP error 800, check that Spotify is linked in the S1 app and try updating SoCo.
