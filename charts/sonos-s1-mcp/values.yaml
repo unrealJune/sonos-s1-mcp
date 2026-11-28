@@ -1,0 +1,83 @@
+image:
+  repository: ghcr.io/unrealjune/sonos-s1-mcp
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# SSDP discovery needs the pod on the speakers' L2 network. Either enable
+# hostNetwork, or leave it off and set sonos.hosts to a speaker IP that the
+# pod can route to.
+hostNetwork: false
+
+sonos:
+  # Comma-separated speaker IPs. One reachable speaker is enough.
+  hosts: ""
+  discoveryTimeout: 5
+  cacheTtl: 300
+
+# Public HTTPS URL that Claude reaches (no trailing /mcp).
+publicUrl: ""
+
+authentik:
+  # e.g. https://auth.example.com/application/o/sonos-s1
+  issuer: ""
+  clientId: ""
+  requiredScopes: ""
+
+spotify:
+  market: US
+
+# Secret env vars: MCP_AUTH_TOKEN, SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET.
+# Prefer existingSecret; otherwise the chart creates one from secretEnv.
+existingSecret: ""
+secretEnv: {}
+#  MCP_AUTH_TOKEN: ""
+#  SPOTIFY_CLIENT_ID: ""
+#  SPOTIFY_CLIENT_SECRET: ""
+
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: sonos.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]

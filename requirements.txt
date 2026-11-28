@@ -1,0 +1,5 @@
+mcp==1.30.0
+soco==0.32.5
+pyjwt[crypto]==2.15.1
+httpx==0.29.0
+uvicorn==0.54.0

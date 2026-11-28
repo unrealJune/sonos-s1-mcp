@@ -1,0 +1,707 @@
+"""Sonos S1 MCP server.
+
+A self-hosted remote MCP connector that controls a Sonos S1 system over the
+local UPnP API (via SoCo). Tool names mirror the official Sonos connector where
+it makes sense, so prompts carry over.
+
+Must run on the same LAN as the speakers. Expose it to Claude through an HTTPS
+tunnel (Cloudflare Tunnel, Tailscale Funnel, reverse proxy) — see README.md.
+"""
+
+from __future__ import annotations
+
+import hmac
+import os
+import threading
+import time
+from typing import Literal
+
+import anyio
+import httpx
+import jwt
+import soco
+from soco import SoCo
+from soco.music_library import MusicLibrary
+from soco.plugins.sharelink import ShareLinkPlugin
+from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")
+SONOS_HOSTS = [h.strip() for h in os.environ.get("SONOS_HOSTS", "").split(",") if h.strip()]
+DISCOVERY_TIMEOUT = int(os.environ.get("SONOS_DISCOVERY_TIMEOUT", "5"))
+CACHE_TTL = int(os.environ.get("SONOS_CACHE_TTL", "300"))
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8080"))
+
+# Authentik OAuth (recommended). Issuer looks like
+# https://auth.example.com/application/o/sonos-s1/
+AUTHENTIK_ISSUER = os.environ.get("AUTHENTIK_ISSUER", "").rstrip("/")
+AUTHENTIK_CLIENT_ID = os.environ.get("AUTHENTIK_CLIENT_ID", "")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")  # e.g. https://sonos.example.com
+REQUIRED_SCOPES = [s for s in os.environ.get("REQUIRED_SCOPES", "").split() if s]
+
+# Spotify Web API app credentials (search only; playback goes through Sonos).
+SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
+SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
+SPOTIFY_MARKET = os.environ.get("SPOTIFY_MARKET", "US")
+
+
+class AuthentikVerifier(TokenVerifier):
+    """Validates Authentik-issued JWT access tokens; also accepts MCP_AUTH_TOKEN
+    as a static bearer token for clients like Claude Code."""
+
+    def __init__(self) -> None:
+        self._jwks = jwt.PyJWKClient(f"{AUTHENTIK_ISSUER}/jwks/", cache_keys=True)
+
+    def _verify(self, token: str) -> AccessToken | None:
+        if AUTH_TOKEN and hmac.compare_digest(token.encode(), AUTH_TOKEN.encode()):
+            return AccessToken(token=token, client_id="static-token", scopes=REQUIRED_SCOPES)
+        try:
+            key = self._jwks.get_signing_key_from_jwt(token).key
+            claims = jwt.decode(
+                token,
+                key,
+                algorithms=["RS256", "ES256"],
+                issuer=f"{AUTHENTIK_ISSUER}/",
+                audience=AUTHENTIK_CLIENT_ID or None,
+                options={"verify_aud": bool(AUTHENTIK_CLIENT_ID)},
+            )
+        except Exception:
+            return None
+        scopes = claims.get("scope", "").split()
+        if any(s not in scopes for s in REQUIRED_SCOPES):
+            return None
+        return AccessToken(
+            token=token,
+            client_id=claims.get("azp") or claims.get("aud") or "",
+            scopes=scopes,
+            expires_at=claims.get("exp"),
+        )
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        return await anyio.to_thread.run_sync(self._verify, token)
+
+
+_auth_kwargs = {}
+if AUTHENTIK_ISSUER:
+    if not PUBLIC_URL:
+        raise SystemExit("PUBLIC_URL is required when AUTHENTIK_ISSUER is set")
+    _auth_kwargs = dict(
+        token_verifier=AuthentikVerifier(),
+        auth=AuthSettings(
+            issuer_url=f"{AUTHENTIK_ISSUER}/",
+            resource_server_url=f"{PUBLIC_URL}/mcp",
+            required_scopes=REQUIRED_SCOPES or None,
+            validate_token_resource=False,  # Authentik puts client_id in aud; verified above
+        ),
+    )
+
+mcp = FastMCP(
+    "sonos-s1",
+    instructions=(
+        "Controls a Sonos S1 system on the user's home network. Players are addressed "
+        "by room name (case-insensitive). Group-level actions (play, pause, favorites, "
+        "queue) accept any room in the group and act on the whole group. Call "
+        "get_households_and_groups_and_players first if unsure of room names."
+    ),
+    host=HOST,
+    port=PORT,
+    stateless_http=True,
+    **_auth_kwargs,
+)
+
+# --------------------------------------------------------------------------
+# Discovery / lookup
+# --------------------------------------------------------------------------
+_lock = threading.Lock()
+_zones: dict[str, SoCo] = {}
+_zones_at = 0.0
+
+
+def _discover() -> dict[str, SoCo]:
+    found: set[SoCo] = set()
+    for host in SONOS_HOSTS:
+        try:
+            found |= set(SoCo(host).all_zones)
+            break  # one reachable seed returns the whole topology
+        except Exception:
+            continue
+    if not found:
+        found = soco.discover(timeout=DISCOVERY_TIMEOUT, include_invisible=False) or set()
+    if not found:
+        raise RuntimeError(
+            "No Sonos players found. Run with host networking, or set SONOS_HOSTS "
+            "to one or more speaker IPs."
+        )
+    return {z.player_name.lower(): z for z in found}
+
+
+def zones(refresh: bool = False) -> dict[str, SoCo]:
+    global _zones, _zones_at
+    with _lock:
+        if refresh or not _zones or time.time() - _zones_at > CACHE_TTL:
+            _zones = _discover()
+            _zones_at = time.time()
+        return _zones
+
+
+def player(name: str) -> SoCo:
+    key = name.strip().lower()
+    z = zones()
+    if key not in z:
+        z = zones(refresh=True)
+    if key in z:
+        return z[key]
+    matches = [v for k, v in z.items() if key in k]
+    if len(matches) == 1:
+        return matches[0]
+    raise ValueError(f"Unknown player '{name}'. Known players: {', '.join(sorted(v.player_name for v in z.values()))}")
+
+
+def coordinator(name: str) -> SoCo:
+    return player(name).group.coordinator
+
+
+def _group_desc(g) -> dict:
+    return {
+        "group": g.label,
+        "coordinator": g.coordinator.player_name,
+        "players": sorted(m.player_name for m in g.members),
+    }
+
+
+# --------------------------------------------------------------------------
+# Discovery tools
+# --------------------------------------------------------------------------
+@mcp.tool()
+def get_households_and_groups_and_players(refresh: bool = False) -> dict:
+    """List every group and player in the Sonos S1 system. Set refresh=true to re-scan the network."""
+    z = zones(refresh=refresh)
+    any_zone = next(iter(z.values()))
+    groups = [_group_desc(g) for g in any_zone.all_groups if g.coordinator.is_visible]
+    players = [
+        {"name": p.player_name, "ip": p.ip_address, "model": p.get_speaker_info().get("model_name")}
+        for p in sorted(z.values(), key=lambda p: p.player_name)
+    ]
+    return {"system": "S1", "groups": groups, "players": players}
+
+
+@mcp.tool()
+def get_now_playing(player_name: str) -> dict:
+    """What is playing on the group containing this player: track, artist, album, position, and play state."""
+    c = coordinator(player_name)
+    track = c.get_current_track_info()
+    transport = c.get_current_transport_info()
+    media = c.get_current_media_info()
+    return {
+        "group": c.group.label,
+        "state": transport.get("current_transport_state"),
+        "title": track.get("title"),
+        "artist": track.get("artist"),
+        "album": track.get("album"),
+        "position": track.get("position"),
+        "duration": track.get("duration"),
+        "album_art": track.get("album_art"),
+        "station": media.get("channel") or None,
+        "play_mode": c.play_mode,
+    }
+
+
+# --------------------------------------------------------------------------
+# Playback
+# --------------------------------------------------------------------------
+@mcp.tool()
+def play(player_name: str) -> str:
+    """Resume playback on the group containing this player."""
+    c = coordinator(player_name)
+    c.play()
+    return f"Playing in {c.group.label}"
+
+
+@mcp.tool()
+def pause(player_name: str) -> str:
+    """Pause playback on the group containing this player."""
+    c = coordinator(player_name)
+    try:
+        c.pause()
+    except Exception:
+        c.stop()  # some radio streams can't pause
+    return f"Paused {c.group.label}"
+
+
+@mcp.tool()
+def pause_all() -> str:
+    """Pause every group in the house."""
+    any_zone = next(iter(zones().values()))
+    for g in any_zone.all_groups:
+        try:
+            g.coordinator.pause()
+        except Exception:
+            pass
+    return "Paused all groups"
+
+
+@mcp.tool()
+def skip_to_next_track(player_name: str) -> str:
+    """Skip to the next track on the group containing this player."""
+    coordinator(player_name).next()
+    return "Skipped forward"
+
+
+@mcp.tool()
+def skip_to_previous_track(player_name: str) -> str:
+    """Go back to the previous track on the group containing this player."""
+    coordinator(player_name).previous()
+    return "Skipped back"
+
+
+@mcp.tool()
+def seek(player_name: str, position: str) -> str:
+    """Seek within the current track. position is H:MM:SS, e.g. 0:01:30."""
+    coordinator(player_name).seek(position)
+    return f"Seeked to {position}"
+
+
+@mcp.tool()
+def get_play_modes(player_name: str) -> dict:
+    """Get shuffle, repeat, and crossfade for the group containing this player."""
+    c = coordinator(player_name)
+    return {"shuffle": c.shuffle, "repeat": c.repeat, "crossfade": c.cross_fade}
+
+
+@mcp.tool()
+def set_play_modes(
+    player_name: str,
+    shuffle: bool | None = None,
+    repeat: Literal["off", "all", "one"] | None = None,
+    crossfade: bool | None = None,
+) -> dict:
+    """Set shuffle, repeat ('off' | 'all' | 'one'), and/or crossfade for the group. Omitted values are unchanged."""
+    c = coordinator(player_name)
+    if shuffle is not None:
+        c.shuffle = shuffle
+    if repeat is not None:
+        c.repeat = {"off": False, "all": True, "one": "ONE"}[repeat]
+    if crossfade is not None:
+        c.cross_fade = crossfade
+    return get_play_modes(player_name)
+
+
+# --------------------------------------------------------------------------
+# Volume
+# --------------------------------------------------------------------------
+@mcp.tool()
+def get_player_volume(player_name: str) -> dict:
+    """Get one player's volume (0-100) and mute state."""
+    p = player(player_name)
+    return {"player": p.player_name, "volume": p.volume, "muted": p.mute}
+
+
+@mcp.tool()
+def set_player_volume(player_name: str, volume: int) -> dict:
+    """Set one player's volume to an absolute level 0-100."""
+    p = player(player_name)
+    p.volume = max(0, min(100, volume))
+    return get_player_volume(player_name)
+
+
+@mcp.tool()
+def adjust_player_volume(player_name: str, delta: int) -> dict:
+    """Change one player's volume by delta (e.g. +5 or -10)."""
+    p = player(player_name)
+    p.set_relative_volume(delta)
+    return get_player_volume(player_name)
+
+
+@mcp.tool()
+def set_player_mute(player_name: str, muted: bool) -> dict:
+    """Mute or unmute one player."""
+    player(player_name).mute = muted
+    return get_player_volume(player_name)
+
+
+@mcp.tool()
+def get_group_volume(player_name: str) -> dict:
+    """Get the group volume (0-100) and mute state for the group containing this player."""
+    g = player(player_name).group
+    return {"group": g.label, "volume": g.volume, "muted": g.mute}
+
+
+@mcp.tool()
+def set_group_volume(player_name: str, volume: int) -> dict:
+    """Set the group volume (0-100), keeping relative levels between rooms."""
+    g = player(player_name).group
+    g.volume = max(0, min(100, volume))
+    return get_group_volume(player_name)
+
+
+@mcp.tool()
+def adjust_group_volume(player_name: str, delta: int) -> dict:
+    """Change the group volume by delta (e.g. +5 or -10)."""
+    g = player(player_name).group
+    g.set_relative_volume(delta)
+    return get_group_volume(player_name)
+
+
+@mcp.tool()
+def set_group_mute(player_name: str, muted: bool) -> dict:
+    """Mute or unmute the whole group containing this player."""
+    g = player(player_name).group
+    g.mute = muted
+    return get_group_volume(player_name)
+
+
+# --------------------------------------------------------------------------
+# Grouping
+# --------------------------------------------------------------------------
+@mcp.tool()
+def add_players_to_group(target_player: str, players_to_add: list[str]) -> dict:
+    """Join players_to_add into the group that target_player is in."""
+    c = coordinator(target_player)
+    for name in players_to_add:
+        p = player(name)
+        if p.uid != c.uid:
+            p.join(c)
+    time.sleep(1)
+    return _group_desc(player(target_player).group)
+
+
+@mcp.tool()
+def remove_players_from_group(players: list[str]) -> str:
+    """Take the given players out of their groups so each plays on its own."""
+    for name in players:
+        player(name).unjoin()
+    return f"Ungrouped: {', '.join(players)}"
+
+
+@mcp.tool()
+def group_all_players(target_player: str) -> dict:
+    """Party mode: join every player in the house into target_player's group."""
+    player(target_player).partymode()
+    time.sleep(1)
+    return _group_desc(player(target_player).group)
+
+
+# --------------------------------------------------------------------------
+# Favorites, playlists, queue
+# --------------------------------------------------------------------------
+def _favorites(c: SoCo):
+    return list(MusicLibrary(c).get_sonos_favorites(complete_result=True))
+
+
+@mcp.tool()
+def get_favorites(player_name: str | None = None) -> list[str]:
+    """List the household's Sonos Favorites by title."""
+    c = player(player_name) if player_name else next(iter(zones().values()))
+    return [f.title for f in _favorites(c)]
+
+
+@mcp.tool()
+def play_favorite(player_name: str, favorite: str) -> str:
+    """Play a Sonos Favorite (by title, case-insensitive, partial match ok) on the group containing this player."""
+    c = coordinator(player_name)
+    favs = _favorites(c)
+    key = favorite.lower()
+    match = next((f for f in favs if f.title.lower() == key), None) or next(
+        (f for f in favs if key in f.title.lower()), None
+    )
+    if not match:
+        raise ValueError(f"No favorite matching '{favorite}'. Favorites: {', '.join(f.title for f in favs)}")
+    try:
+        c.play_uri(match.get_uri(), match.resource_meta_data, title=match.title)
+    except Exception:
+        # Containers (albums, playlists) must go through the queue.
+        c.clear_queue()
+        c.add_to_queue(match.reference)
+        c.play_from_queue(0)
+    return f"Playing '{match.title}' in {c.group.label}"
+
+
+@mcp.tool()
+def get_playlists() -> list[str]:
+    """List Sonos playlists saved in the S1 system."""
+    any_zone = next(iter(zones().values()))
+    return [p.title for p in any_zone.get_sonos_playlists(complete_result=True)]
+
+
+@mcp.tool()
+def play_playlist(player_name: str, playlist: str, shuffle: bool = False) -> str:
+    """Replace the queue with a saved Sonos playlist and play it."""
+    c = coordinator(player_name)
+    pls = c.get_sonos_playlists(complete_result=True)
+    key = playlist.lower()
+    match = next((p for p in pls if p.title.lower() == key), None) or next(
+        (p for p in pls if key in p.title.lower()), None
+    )
+    if not match:
+        raise ValueError(f"No playlist matching '{playlist}'. Playlists: {', '.join(p.title for p in pls)}")
+    c.clear_queue()
+    c.add_to_queue(match)
+    c.shuffle = shuffle
+    c.play_from_queue(0)
+    return f"Playing playlist '{match.title}' in {c.group.label}"
+
+
+@mcp.tool()
+def get_queue(player_name: str, limit: int = 50) -> list[dict]:
+    """Show the play queue for the group containing this player."""
+    c = coordinator(player_name)
+    return [
+        {"index": i, "title": t.title, "artist": getattr(t, "creator", None), "album": getattr(t, "album", None)}
+        for i, t in enumerate(c.get_queue(max_items=limit))
+    ]
+
+
+@mcp.tool()
+def play_from_queue(player_name: str, index: int) -> str:
+    """Start playing the queue at the given 0-based index."""
+    coordinator(player_name).play_from_queue(index)
+    return f"Playing queue item {index}"
+
+
+@mcp.tool()
+def remove_from_queue(player_name: str, index: int) -> str:
+    """Remove the queue item at the given 0-based index."""
+    coordinator(player_name).remove_from_queue(index)
+    return f"Removed queue item {index}"
+
+
+@mcp.tool()
+def clear_queue(player_name: str) -> str:
+    """Empty the play queue for the group containing this player."""
+    coordinator(player_name).clear_queue()
+    return "Queue cleared"
+
+
+# --------------------------------------------------------------------------
+# Inputs, sound settings, sleep timer, alarms
+# --------------------------------------------------------------------------
+@mcp.tool()
+def switch_to_tv(player_name: str) -> str:
+    """Switch a home theater player (Playbar, Beam, Playbase...) to its TV input."""
+    p = player(player_name)
+    p.switch_to_tv()
+    return f"{p.player_name} switched to TV"
+
+
+@mcp.tool()
+def switch_to_line_in(player_name: str) -> str:
+    """Switch to the line-in input of a player that has one (Play:5, Connect, Port...)."""
+    p = player(player_name)
+    p.switch_to_line_in()
+    return f"{p.player_name} switched to line-in"
+
+
+@mcp.tool()
+def get_night_sound_and_speech_enhancement(player_name: str) -> dict:
+    """Get night sound and speech enhancement on a home theater player."""
+    p = player(player_name)
+    return {"player": p.player_name, "night_sound": p.night_mode, "speech_enhancement": p.dialog_mode}
+
+
+@mcp.tool()
+def set_night_sound_and_speech_enhancement(
+    player_name: str, night_sound: bool | None = None, speech_enhancement: bool | None = None
+) -> dict:
+    """Turn night sound and/or speech enhancement on or off on a home theater player."""
+    p = player(player_name)
+    if night_sound is not None:
+        p.night_mode = night_sound
+    if speech_enhancement is not None:
+        p.dialog_mode = speech_enhancement
+    return get_night_sound_and_speech_enhancement(player_name)
+
+
+@mcp.tool()
+def get_eq(player_name: str) -> dict:
+    """Get bass, treble (-10..10) and loudness for a player."""
+    p = player(player_name)
+    return {"player": p.player_name, "bass": p.bass, "treble": p.treble, "loudness": p.loudness}
+
+
+@mcp.tool()
+def set_eq(player_name: str, bass: int | None = None, treble: int | None = None, loudness: bool | None = None) -> dict:
+    """Set bass and/or treble (-10..10) and/or loudness for a player."""
+    p = player(player_name)
+    if bass is not None:
+        p.bass = max(-10, min(10, bass))
+    if treble is not None:
+        p.treble = max(-10, min(10, treble))
+    if loudness is not None:
+        p.loudness = loudness
+    return get_eq(player_name)
+
+
+@mcp.tool()
+def get_sleep_timer(player_name: str) -> dict:
+    """Seconds remaining on the group's sleep timer (null if none)."""
+    return {"seconds_remaining": coordinator(player_name).get_sleep_timer()}
+
+
+@mcp.tool()
+def set_sleep_timer(player_name: str, minutes: int | None) -> str:
+    """Set the group's sleep timer in minutes, or null to cancel it."""
+    c = coordinator(player_name)
+    c.set_sleep_timer(minutes * 60 if minutes else None)
+    return f"Sleep timer {'set to ' + str(minutes) + ' min' if minutes else 'cancelled'} for {c.group.label}"
+
+
+@mcp.tool()
+def list_alarms() -> list[dict]:
+    """List alarms configured in the S1 system."""
+    from soco.alarms import get_alarms
+
+    any_zone = next(iter(zones().values()))
+    return [
+        {
+            "id": a.alarm_id,
+            "room": a.zone.player_name,
+            "time": a.start_time.strftime("%H:%M"),
+            "recurrence": a.recurrence,
+            "enabled": a.enabled,
+            "volume": a.volume,
+        }
+        for a in get_alarms(any_zone)
+    ]
+
+
+# --------------------------------------------------------------------------
+# Spotify (uses the Spotify account linked in the Sonos S1 app)
+# --------------------------------------------------------------------------
+_sp_token: tuple[str, float] = ("", 0.0)
+
+
+def _spotify_get(path: str, params: dict) -> dict:
+    global _sp_token
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        raise RuntimeError("Spotify search needs SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.")
+    if time.time() > _sp_token[1] - 60:
+        r = httpx.post(
+            "https://accounts.spotify.com/api/token",
+            data={"grant_type": "client_credentials"},
+            auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
+            timeout=10,
+        )
+        r.raise_for_status()
+        j = r.json()
+        _sp_token = (j["access_token"], time.time() + j["expires_in"])
+    r = httpx.get(
+        f"https://api.spotify.com/v1/{path}",
+        params=params,
+        headers={"Authorization": f"Bearer {_sp_token[0]}"},
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def _artists(item: dict) -> str:
+    return ", ".join(a["name"] for a in item.get("artists", []))
+
+
+@mcp.tool()
+def search_spotify(
+    query: str,
+    type: Literal["track", "album", "artist", "playlist"] = "track",
+    limit: int = 10,
+) -> list[dict]:
+    """Search Spotify. Returns items with a spotify: URI to pass to play_spotify."""
+    data = _spotify_get("search", {"q": query, "type": type, "limit": max(1, min(limit, 50)), "market": SPOTIFY_MARKET})
+    out = []
+    for item in data[f"{type}s"]["items"]:
+        if not item:
+            continue
+        entry = {"name": item["name"], "uri": item["uri"]}
+        if type in ("track", "album"):
+            entry["artist"] = _artists(item)
+        if type == "track":
+            entry["album"] = item["album"]["name"]
+        if type == "playlist":
+            entry["owner"] = (item.get("owner") or {}).get("display_name")
+        out.append(entry)
+    return out
+
+
+@mcp.tool()
+def play_spotify(
+    player_name: str,
+    uri: str,
+    mode: Literal["replace", "play_next", "add_to_end"] = "replace",
+) -> str:
+    """Play a Spotify track, album, playlist, or artist (spotify: URI or open.spotify.com link) on the
+    group containing this player. mode: 'replace' clears the queue and plays now, 'play_next' inserts
+    after the current track, 'add_to_end' appends. Artists play their top tracks."""
+    c = coordinator(player_name)
+    share = ShareLinkPlugin(c)
+    uris = [uri]
+    if ":artist:" in uri or "/artist/" in uri:
+        artist_id = uri.rstrip("/").split("/")[-1].split(":")[-1].split("?")[0]
+        top = _spotify_get(f"artists/{artist_id}/top-tracks", {"market": SPOTIFY_MARKET})
+        uris = [t["uri"] for t in top["tracks"]]
+    elif not share.is_share_link(uri):
+        raise ValueError(f"Not a Spotify link or URI: {uri}")
+
+    if mode == "replace":
+        c.clear_queue()
+        for u in uris:
+            share.add_share_link_to_queue(u)
+        c.play_from_queue(0)
+        return f"Playing {uri} in {c.group.label}"
+    if mode == "play_next":
+        cur = int(c.get_current_track_info().get("playlist_position") or 0)
+        for i, u in enumerate(uris):
+            share.add_share_link_to_queue(u, position=cur + 1 + i)
+        return f"Queued {uri} to play next in {c.group.label}"
+    for u in uris:
+        share.add_share_link_to_queue(u)
+    return f"Added {uri} to the end of the queue in {c.group.label}"
+
+
+# --------------------------------------------------------------------------
+# HTTP app + auth
+# --------------------------------------------------------------------------
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(_: Request):
+    return PlainTextResponse("ok")
+
+
+class TokenAuth(BaseHTTPMiddleware):
+    """Static-token mode (used only when AUTHENTIK_ISSUER is unset). Accept `Authorization: Bearer <token>` or `?token=<token>`.
+
+    claude.ai custom connectors can't send static headers, so the query-param
+    form lets you paste a URL like https://sonos.example.com/mcp?token=...
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path == "/healthz":
+            return PlainTextResponse("ok")
+        if AUTH_TOKEN:
+            header = request.headers.get("authorization", "")
+            supplied = header[7:] if header.lower().startswith("bearer ") else request.query_params.get("token", "")
+            if not hmac.compare_digest(supplied.encode(), AUTH_TOKEN.encode()):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return await call_next(request)
+
+
+def main() -> None:
+    import uvicorn
+
+    app = mcp.streamable_http_app()
+    if AUTHENTIK_ISSUER:
+        print(f"OAuth via Authentik: {AUTHENTIK_ISSUER}/ (resource {PUBLIC_URL}/mcp)")
+    else:
+        if not AUTH_TOKEN:
+            print("WARNING: no auth configured — anyone who can reach this server can control your speakers.")
+        app.add_middleware(TokenAuth)
+    uvicorn.run(app, host=HOST, port=PORT, proxy_headers=True, forwarded_allow_ips="*")
+
+
+if __name__ == "__main__":
+    main()

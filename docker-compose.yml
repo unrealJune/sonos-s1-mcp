@@ -1,0 +1,8 @@
+services:
+  sonos-s1-mcp:
+    build: .
+    restart: unless-stopped
+    # Host networking lets SSDP discovery find the speakers. If you set
+    # SONOS_HOSTS you can drop this and publish 8080 instead.
+    network_mode: host
+    env_file: .env

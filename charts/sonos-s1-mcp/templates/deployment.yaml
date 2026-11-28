@@ -1,0 +1,107 @@
+{{- if and .Values.authentik.issuer (not .Values.publicUrl) }}
+{{- fail "publicUrl is required when authentik.issuer is set" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sonos-s1-mcp.fullname" . }}
+  labels:
+    {{- include "sonos-s1-mcp.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    # hostNetwork pods can't overlap on the same port; one replica is plenty.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sonos-s1-mcp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- if and (not .Values.existingSecret) .Values.secretEnv }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "sonos-s1-mcp.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: server
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+          env:
+            - name: PORT
+              value: {{ .Values.service.port | quote }}
+            - name: SONOS_HOSTS
+              value: {{ .Values.sonos.hosts | quote }}
+            - name: SONOS_DISCOVERY_TIMEOUT
+              value: {{ .Values.sonos.discoveryTimeout | quote }}
+            - name: SONOS_CACHE_TTL
+              value: {{ .Values.sonos.cacheTtl | quote }}
+            - name: PUBLIC_URL
+              value: {{ .Values.publicUrl | quote }}
+            - name: AUTHENTIK_ISSUER
+              value: {{ .Values.authentik.issuer | quote }}
+            - name: AUTHENTIK_CLIENT_ID
+              value: {{ .Values.authentik.clientId | quote }}
+            - name: REQUIRED_SCOPES
+              value: {{ .Values.authentik.requiredScopes | quote }}
+            - name: SPOTIFY_MARKET
+              value: {{ .Values.spotify.market | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if or .Values.existingSecret .Values.secretEnv }}
+          envFrom:
+            - secretRef:
+                name: {{ include "sonos-s1-mcp.secretName" . }}
+          {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

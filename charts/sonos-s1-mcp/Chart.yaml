@@ -1,0 +1,9 @@
+apiVersion: v2
+name: sonos-s1-mcp
+description: Self-hosted MCP connector for Sonos S1 systems
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/unrealJune/sonos-s1-mcp
+sources:
+  - https://github.com/unrealJune/sonos-s1-mcp

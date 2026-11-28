@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install ruff && ruff check --select E9,F server.py
+      - uses: azure/setup-helm@v4
+      - run: |
+          helm lint charts/sonos-s1-mcp
+          helm lint charts/sonos-s1-mcp --set authentik.issuer=https://a/application/o/x,publicUrl=https://s,hostNetwork=true,ingress.enabled=true,secretEnv.MCP_AUTH_TOKEN=x
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t sonos-s1-mcp:ci .
+      - run: scripts/smoke.sh sonos-s1-mcp:ci
+
+  # Single stable check name for branch protection / auto-merge.
+  ci-ok:
+    if: always()
+    needs: [lint, image]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          [[ "${{ needs.lint.result }}" == success && "${{ needs.image.result }}" == success ]]
