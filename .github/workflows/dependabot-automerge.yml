@@ -1,16 +1,23 @@
 name: Dependabot auto-merge
 
 # Enables auto-merge on every Dependabot PR (patch, minor, and major).
-# The PR only merges once the required `ci-ok` check passes.
-on: pull_request
+# PRs only merge once the required `ci-ok` check passes.
+#
+# GitHub sometimes drops auto-merge when sibling PRs land, and merges made with
+# GITHUB_TOKEN don't trigger new runs, so an hourly sweep re-arms open PRs.
+on:
+  pull_request:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
-  automerge:
-    if: github.actor == 'dependabot[bot]'
+  on-pr:
+    if: github.event_name == 'pull_request' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - id: meta
@@ -23,3 +30,19 @@ jobs:
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sweep:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-arm auto-merge on open Dependabot PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr list -R "$REPO" --author "app/dependabot" --state open \
+            --json number,autoMergeRequest -q '.[] | select(.autoMergeRequest == null) | .number' |
+          while read -r n; do
+            echo "arming #$n"
+            gh pr merge -R "$REPO" --auto --squash "$n" || echo "::warning::could not arm #$n"
+          done

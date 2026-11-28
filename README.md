@@ -95,7 +95,7 @@ Playback goes through the Spotify account that's **linked in your Sonos S1 app**
 ## Development
 
 - `scripts/smoke.sh <image>` checks health, 401s, OAuth metadata, and tool listing. CI runs it on every PR.
-- Dependabot opens weekly PRs for pip, the Docker base image, and GitHub Actions. Every update (patch, minor, and major) gets auto-merge, and it merges only after the required `ci-ok` check passes.
+- Dependabot opens weekly PRs for pip, the Docker base image, and GitHub Actions. Every update (patch, minor, and major) gets auto-merge, and it merges only after the required `ci-ok` check passes. An hourly sweep re-arms any PR that GitHub dropped auto-merge on.
 - To release, push a `vX.Y.Z` tag. That publishes the versioned image and the chart.
 
 ## Caveats
