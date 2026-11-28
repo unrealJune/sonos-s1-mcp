@@ -186,9 +186,16 @@ def coordinator(name: str) -> SoCo:
     return player(name).group.coordinator
 
 
+def _label(g) -> str:
+    """Group name without repeats: SoCo's label lists each speaker in a stereo
+    pair or home-theater set, so a pair reads "Room, Room"."""
+    names = [g.coordinator.player_name] + sorted(m.player_name for m in g.members)
+    return ", ".join(dict.fromkeys(names))
+
+
 def _group_desc(g) -> dict:
     return {
-        "group": g.label,
+        "group": _label(g),
         "coordinator": g.coordinator.player_name,
         "players": sorted({m.player_name for m in g.members if m.is_visible}),
     }
@@ -218,7 +225,7 @@ def get_now_playing(player_name: str) -> dict:
     transport = c.get_current_transport_info()
     media = c.get_current_media_info()
     return {
-        "group": c.group.label,
+        "group": _label(c.group),
         "state": transport.get("current_transport_state"),
         "title": track.get("title"),
         "artist": track.get("artist"),
@@ -239,7 +246,7 @@ def play(player_name: str) -> str:
     """Resume playback on the group containing this player."""
     c = coordinator(player_name)
     c.play()
-    return f"Playing in {c.group.label}"
+    return f"Playing in {_label(c.group)}"
 
 
 @tool()
@@ -250,7 +257,7 @@ def pause(player_name: str) -> str:
         c.pause()
     except Exception:
         c.stop()  # some radio streams can't pause
-    return f"Paused {c.group.label}"
+    return f"Paused {_label(c.group)}"
 
 
 @tool()
@@ -348,7 +355,7 @@ def set_player_mute(player_name: str, muted: bool) -> dict:
 def get_group_volume(player_name: str) -> dict:
     """Get the group volume (0-100) and mute state for the group containing this player."""
     g = player(player_name).group
-    return {"group": g.label, "volume": g.volume, "muted": g.mute}
+    return {"group": _label(g), "volume": g.volume, "muted": g.mute}
 
 
 @tool()
@@ -438,7 +445,7 @@ def play_favorite(player_name: str, favorite: str) -> str:
         c.clear_queue()
         c.add_to_queue(match.reference)
         c.play_from_queue(0)
-    return f"Playing '{match.title}' in {c.group.label}"
+    return f"Playing '{match.title}' in {_label(c.group)}"
 
 
 @tool()
@@ -463,14 +470,14 @@ def play_playlist(player_name: str, playlist: str, shuffle: bool = False) -> str
     c.add_to_queue(match)
     c.shuffle = shuffle
     c.play_from_queue(0)
-    return f"Playing playlist '{match.title}' in {c.group.label}"
+    return f"Playing playlist '{match.title}' in {_label(c.group)}"
 
 
 @tool()
 def get_queue(player_name: str, limit: int = 50) -> dict:
     """Show the play queue for the group containing this player."""
     c = coordinator(player_name)
-    return {"group": c.group.label, "queue": [
+    return {"group": _label(c.group), "queue": [
         {"index": i, "title": t.title, "artist": getattr(t, "creator", None), "album": getattr(t, "album", None)}
         for i, t in enumerate(c.get_queue(max_items=limit))
     ]}
@@ -567,7 +574,7 @@ def set_sleep_timer(player_name: str, minutes: int | None) -> str:
     """Set the group's sleep timer in minutes, or null to cancel it."""
     c = coordinator(player_name)
     c.set_sleep_timer(minutes * 60 if minutes else None)
-    return f"Sleep timer {'set to ' + str(minutes) + ' min' if minutes else 'cancelled'} for {c.group.label}"
+    return f"Sleep timer {'set to ' + str(minutes) + ' min' if minutes else 'cancelled'} for {_label(c.group)}"
 
 
 @tool()
@@ -670,15 +677,15 @@ def play_spotify(
         for u in uris:
             share.add_share_link_to_queue(u)
         c.play_from_queue(0)
-        return f"Playing {uri} in {c.group.label}"
+        return f"Playing {uri} in {_label(c.group)}"
     if mode == "play_next":
         cur = int(c.get_current_track_info().get("playlist_position") or 0)
         for i, u in enumerate(uris):
             share.add_share_link_to_queue(u, position=cur + 1 + i)
-        return f"Queued {uri} to play next in {c.group.label}"
+        return f"Queued {uri} to play next in {_label(c.group)}"
     for u in uris:
         share.add_share_link_to_queue(u)
-    return f"Added {uri} to the end of the queue in {c.group.label}"
+    return f"Added {uri} to the end of the queue in {_label(c.group)}"
 
 
 # --------------------------------------------------------------------------
@@ -817,8 +824,8 @@ def play_spotify_tracks(
             share.add_share_link_to_queue(u)
     if mode == "replace":
         c.play_from_queue(0)
-        return f"Playing {len(uris)} tracks in {c.group.label}"
-    return f"Queued {len(uris)} tracks ({mode}) in {c.group.label}"
+        return f"Playing {len(uris)} tracks in {_label(c.group)}"
+    return f"Queued {len(uris)} tracks ({mode}) in {_label(c.group)}"
 
 
 # --------------------------------------------------------------------------
