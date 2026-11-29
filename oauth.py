@@ -41,6 +41,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 SCOPE = "sonos"
+STATIC_CLIENT_ID = "static-token"  # client_id on the AccessToken for MCP_AUTH_TOKEN callers
 ACCESS_TTL = 60 * 60
 REFRESH_TTL = 30 * 24 * 60 * 60
 CODE_TTL = 5 * 60
@@ -378,7 +379,7 @@ class OIDCAuthServer:
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         if self.static_token and hmac.compare_digest(token.encode(), self.static_token.encode()):
-            return AccessToken(token=token, client_id="static-token", scopes=[SCOPE])
+            return AccessToken(token=token, client_id=STATIC_CLIENT_ID, scopes=[SCOPE])
         row = self._load_token(token, "access")
         if not row:
             return None

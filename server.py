@@ -1,8 +1,8 @@
 """Sonos S1 MCP server.
 
 A self-hosted remote MCP connector that controls a Sonos S1 system over the
-local UPnP API (via SoCo). Tool names mirror the official Sonos connector where
-it makes sense, so prompts carry over.
+local UPnP API (via SoCo). It exposes ten broad tools rather than one per
+action, to keep an agent's context small.
 
 Must run on the same LAN as the speakers. Expose it to Claude through an HTTPS
 tunnel (Cloudflare Tunnel, Tailscale Funnel, reverse proxy) — see README.md.
@@ -22,6 +22,7 @@ import soco
 from soco import SoCo
 from soco.music_library import MusicLibrary
 from soco.plugins.sharelink import ShareLinkPlugin
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -30,8 +31,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
-from oauth import SCOPE, OIDCAuthServer
-from spotify_user import SpotifyUser
+from oauth import SCOPE, STATIC_CLIENT_ID, OIDCAuthServer
+from spotify_user import OWNER, SpotifyUser
 
 # --------------------------------------------------------------------------
 # Config
@@ -58,7 +59,7 @@ ALLOWED_REDIRECT_HOSTS = [
 ]
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
-# Spotify Web API app credentials (search only; playback goes through Sonos).
+# Spotify Web API app credentials (search and account links; playback goes through Sonos).
 SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 SPOTIFY_MARKET = os.environ.get("SPOTIFY_MARKET", "US")
@@ -101,10 +102,11 @@ if OIDC_ISSUER:
 mcp = MCPServer(
     "sonos-s1",
     instructions=(
-        "Controls a Sonos S1 system on the user's home network. Players are addressed "
-        "by room name (case-insensitive). Group-level actions (play, pause, favorites, "
-        "queue) accept any room in the group and act on the whole group. Call "
-        "get_households_and_groups_and_players first if unsure of room names."
+        "Controls a Sonos S1 system on the user's home network. Rooms are addressed by "
+        "name (case-insensitive). Group-level actions (play, control, queue) accept any "
+        "room in the group and act on the whole group. Call get_system first if unsure "
+        "of room names. Several people in the house may use this server; my_spotify "
+        "shows only the caller's own Spotify account."
     ),
     version=os.environ.get("APP_VERSION", "dev"),
     **_auth_kwargs,
@@ -199,405 +201,308 @@ def _group_desc(g) -> dict:
         "coordinator": g.coordinator.player_name,
         "players": sorted({m.player_name for m in g.members if m.is_visible}),
     }
+def _any_zone() -> SoCo:
+    return next(iter(zones().values()))
 
 
-# --------------------------------------------------------------------------
-# Discovery tools
-# --------------------------------------------------------------------------
-@tool()
-def get_households_and_groups_and_players(refresh: bool = False) -> dict:
-    """List every group and player in the Sonos S1 system. Set refresh=true to re-scan the network."""
-    z = zones(refresh=refresh)
-    any_zone = next(iter(z.values()))
-    groups = [_group_desc(g) for g in any_zone.all_groups if g.coordinator.is_visible]
-    players = [
-        {"name": p.player_name, "ip": p.ip_address, "model": p.get_speaker_info().get("model_name")}
-        for p in sorted(z.values(), key=lambda p: p.player_name)
-    ]
-    return {"system": "S1", "groups": groups, "players": players}
+def _try(fn, default=None):
+    """Read a property some players don't have (night sound on a Play:3, ...)."""
+    try:
+        return fn()
+    except Exception:
+        return default
 
 
-@tool()
-def get_now_playing(player_name: str) -> dict:
-    """What is playing on the group containing this player: track, artist, album, position, and play state."""
-    c = coordinator(player_name)
+def _now_playing(c: SoCo) -> dict:
     track = c.get_current_track_info()
-    transport = c.get_current_transport_info()
     media = c.get_current_media_info()
     return {
-        "group": _label(c.group),
-        "state": transport.get("current_transport_state"),
-        "title": track.get("title"),
-        "artist": track.get("artist"),
-        "album": track.get("album"),
+        "state": c.get_current_transport_info().get("current_transport_state"),
+        "title": track.get("title") or None,
+        "artist": track.get("artist") or None,
+        "album": track.get("album") or None,
         "position": track.get("position"),
         "duration": track.get("duration"),
-        "album_art": track.get("album_art"),
         "station": media.get("channel") or None,
-        "play_mode": c.play_mode,
+        "album_art": track.get("album_art") or None,
     }
 
 
-# --------------------------------------------------------------------------
-# Playback
-# --------------------------------------------------------------------------
-@tool()
-def play(player_name: str) -> str:
-    """Resume playback on the group containing this player."""
-    c = coordinator(player_name)
-    c.play()
-    return f"Playing in {_label(c.group)}"
+def _match(items, name: str, kind: str):
+    key = name.lower()
+    hit = next((i for i in items if i.title.lower() == key), None) or next(
+        (i for i in items if key in i.title.lower()), None
+    )
+    if not hit:
+        raise ValueError(f"No {kind} matching '{name}'. {kind.capitalize()}s: {', '.join(i.title for i in items)}")
+    return hit
 
 
-@tool()
-def pause(player_name: str) -> str:
-    """Pause playback on the group containing this player."""
-    c = coordinator(player_name)
-    try:
-        c.pause()
-    except Exception:
-        c.stop()  # some radio streams can't pause
-    return f"Paused {_label(c.group)}"
-
-
-@tool()
-def pause_all() -> str:
-    """Pause every group in the house."""
-    any_zone = next(iter(zones().values()))
-    for g in any_zone.all_groups:
-        try:
-            g.coordinator.pause()
-        except Exception:
-            pass
-    return "Paused all groups"
-
-
-@tool()
-def skip_to_next_track(player_name: str) -> str:
-    """Skip to the next track on the group containing this player."""
-    coordinator(player_name).next()
-    return "Skipped forward"
-
-
-@tool()
-def skip_to_previous_track(player_name: str) -> str:
-    """Go back to the previous track on the group containing this player."""
-    coordinator(player_name).previous()
-    return "Skipped back"
-
-
-@tool()
-def seek(player_name: str, position: str) -> str:
-    """Seek within the current track. position is H:MM:SS, e.g. 0:01:30."""
-    coordinator(player_name).seek(position)
-    return f"Seeked to {position}"
-
-
-@tool()
-def get_play_modes(player_name: str) -> dict:
-    """Get shuffle, repeat, and crossfade for the group containing this player."""
-    c = coordinator(player_name)
-    return {"shuffle": c.shuffle, "repeat": c.repeat, "crossfade": c.cross_fade}
-
-
-@tool()
-def set_play_modes(
-    player_name: str,
-    shuffle: bool | None = None,
-    repeat: Literal["off", "all", "one"] | None = None,
-    crossfade: bool | None = None,
-) -> dict:
-    """Set shuffle, repeat ('off' | 'all' | 'one'), and/or crossfade for the group. Omitted values are unchanged."""
-    c = coordinator(player_name)
-    if shuffle is not None:
-        c.shuffle = shuffle
-    if repeat is not None:
-        c.repeat = {"off": False, "all": True, "one": "ONE"}[repeat]
-    if crossfade is not None:
-        c.cross_fade = crossfade
-    return get_play_modes(player_name)
-
-
-# --------------------------------------------------------------------------
-# Volume
-# --------------------------------------------------------------------------
-@tool()
-def get_player_volume(player_name: str) -> dict:
-    """Get one player's volume (0-100) and mute state."""
-    p = player(player_name)
-    return {"player": p.player_name, "volume": p.volume, "muted": p.mute}
-
-
-@tool()
-def set_player_volume(player_name: str, volume: int) -> dict:
-    """Set one player's volume to an absolute level 0-100."""
-    p = player(player_name)
-    p.volume = max(0, min(100, volume))
-    return get_player_volume(player_name)
-
-
-@tool()
-def adjust_player_volume(player_name: str, delta: int) -> dict:
-    """Change one player's volume by delta (e.g. +5 or -10)."""
-    p = player(player_name)
-    p.set_relative_volume(delta)
-    return get_player_volume(player_name)
-
-
-@tool()
-def set_player_mute(player_name: str, muted: bool) -> dict:
-    """Mute or unmute one player."""
-    player(player_name).mute = muted
-    return get_player_volume(player_name)
-
-
-@tool()
-def get_group_volume(player_name: str) -> dict:
-    """Get the group volume (0-100) and mute state for the group containing this player."""
-    g = player(player_name).group
-    return {"group": _label(g), "volume": g.volume, "muted": g.mute}
-
-
-@tool()
-def set_group_volume(player_name: str, volume: int) -> dict:
-    """Set the group volume (0-100), keeping relative levels between rooms."""
-    g = player(player_name).group
-    g.volume = max(0, min(100, volume))
-    return get_group_volume(player_name)
-
-
-@tool()
-def adjust_group_volume(player_name: str, delta: int) -> dict:
-    """Change the group volume by delta (e.g. +5 or -10)."""
-    g = player(player_name).group
-    g.set_relative_volume(delta)
-    return get_group_volume(player_name)
-
-
-@tool()
-def set_group_mute(player_name: str, muted: bool) -> dict:
-    """Mute or unmute the whole group containing this player."""
-    g = player(player_name).group
-    g.mute = muted
-    return get_group_volume(player_name)
-
-
-# --------------------------------------------------------------------------
-# Grouping
-# --------------------------------------------------------------------------
-@tool()
-def add_players_to_group(target_player: str, players_to_add: list[str]) -> dict:
-    """Join players_to_add into the group that target_player is in."""
-    c = coordinator(target_player)
-    for name in players_to_add:
-        p = player(name)
-        if p.uid != c.uid:
-            p.join(c)
-    time.sleep(1)
-    return _group_desc(player(target_player).group)
-
-
-@tool()
-def remove_players_from_group(players: list[str]) -> str:
-    """Take the given players out of their groups so each plays on its own."""
-    for name in players:
-        player(name).unjoin()
-    return f"Ungrouped: {', '.join(players)}"
-
-
-@tool()
-def group_all_players(target_player: str) -> dict:
-    """Party mode: join every player in the house into target_player's group."""
-    player(target_player).partymode()
-    time.sleep(1)
-    return _group_desc(player(target_player).group)
-
-
-# --------------------------------------------------------------------------
-# Favorites, playlists, queue
-# --------------------------------------------------------------------------
 def _favorites(c: SoCo):
     return list(MusicLibrary(c).get_sonos_favorites(complete_result=True))
 
 
-@tool()
-def get_favorites(player_name: str | None = None) -> dict:
-    """List the household's Sonos Favorites by title."""
-    c = player(player_name) if player_name else next(iter(zones().values()))
-    return {"favorites": [f.title for f in _favorites(c)]}
-
-
-@tool()
-def play_favorite(player_name: str, favorite: str) -> str:
-    """Play a Sonos Favorite (by title, case-insensitive, partial match ok) on the group containing this player."""
-    c = coordinator(player_name)
-    favs = _favorites(c)
-    key = favorite.lower()
-    match = next((f for f in favs if f.title.lower() == key), None) or next(
-        (f for f in favs if key in f.title.lower()), None
-    )
-    if not match:
-        raise ValueError(f"No favorite matching '{favorite}'. Favorites: {', '.join(f.title for f in favs)}")
-    try:
-        c.play_uri(match.get_uri(), match.resource_meta_data, title=match.title)
-    except Exception:
-        # Containers (albums, playlists) must go through the queue.
-        c.clear_queue()
-        c.add_to_queue(match.reference)
-        c.play_from_queue(0)
-    return f"Playing '{match.title}' in {_label(c.group)}"
-
-
-@tool()
-def get_playlists() -> dict:
-    """List Sonos playlists saved in the S1 system."""
-    any_zone = next(iter(zones().values()))
-    return {"playlists": [p.title for p in any_zone.get_sonos_playlists(complete_result=True)]}
-
-
-@tool()
-def play_playlist(player_name: str, playlist: str, shuffle: bool = False) -> str:
-    """Replace the queue with a saved Sonos playlist and play it."""
-    c = coordinator(player_name)
-    pls = c.get_sonos_playlists(complete_result=True)
-    key = playlist.lower()
-    match = next((p for p in pls if p.title.lower() == key), None) or next(
-        (p for p in pls if key in p.title.lower()), None
-    )
-    if not match:
-        raise ValueError(f"No playlist matching '{playlist}'. Playlists: {', '.join(p.title for p in pls)}")
-    c.clear_queue()
-    c.add_to_queue(match)
-    c.shuffle = shuffle
-    c.play_from_queue(0)
-    return f"Playing playlist '{match.title}' in {_label(c.group)}"
-
-
-@tool()
-def get_queue(player_name: str, limit: int = 50) -> dict:
-    """Show the play queue for the group containing this player."""
-    c = coordinator(player_name)
-    return {"group": _label(c.group), "queue": [
-        {"index": i, "title": t.title, "artist": getattr(t, "creator", None), "album": getattr(t, "album", None)}
-        for i, t in enumerate(c.get_queue(max_items=limit))
-    ]}
-
-
-@tool()
-def play_from_queue(player_name: str, index: int) -> str:
-    """Start playing the queue at the given 0-based index."""
-    coordinator(player_name).play_from_queue(index)
-    return f"Playing queue item {index}"
-
-
-@tool()
-def remove_from_queue(player_name: str, index: int) -> str:
-    """Remove the queue item at the given 0-based index."""
-    coordinator(player_name).remove_from_queue(index)
-    return f"Removed queue item {index}"
-
-
-@tool()
-def clear_queue(player_name: str) -> str:
-    """Empty the play queue for the group containing this player."""
-    coordinator(player_name).clear_queue()
-    return "Queue cleared"
-
-
 # --------------------------------------------------------------------------
-# Inputs, sound settings, sleep timer, alarms
+# 1. What's there and what's playing
 # --------------------------------------------------------------------------
 @tool()
-def switch_to_tv(player_name: str) -> str:
-    """Switch a home theater player (Playbar, Beam, Playbase...) to its TV input."""
-    p = player(player_name)
-    p.switch_to_tv()
-    return f"{p.player_name} switched to TV"
-
-
-@tool()
-def switch_to_line_in(player_name: str) -> str:
-    """Switch to the line-in input of a player that has one (Play:5, Connect, Port...)."""
-    p = player(player_name)
-    p.switch_to_line_in()
-    return f"{p.player_name} switched to line-in"
-
-
-@tool()
-def get_night_sound_and_speech_enhancement(player_name: str) -> dict:
-    """Get night sound and speech enhancement on a home theater player."""
-    p = player(player_name)
-    return {"player": p.player_name, "night_sound": p.night_mode, "speech_enhancement": p.dialog_mode}
-
-
-@tool()
-def set_night_sound_and_speech_enhancement(
-    player_name: str, night_sound: bool | None = None, speech_enhancement: bool | None = None
-) -> dict:
-    """Turn night sound and/or speech enhancement on or off on a home theater player."""
-    p = player(player_name)
-    if night_sound is not None:
-        p.night_mode = night_sound
-    if speech_enhancement is not None:
-        p.dialog_mode = speech_enhancement
-    return get_night_sound_and_speech_enhancement(player_name)
-
-
-@tool()
-def get_eq(player_name: str) -> dict:
-    """Get bass, treble (-10..10) and loudness for a player."""
-    p = player(player_name)
-    return {"player": p.player_name, "bass": p.bass, "treble": p.treble, "loudness": p.loudness}
-
-
-@tool()
-def set_eq(player_name: str, bass: int | None = None, treble: int | None = None, loudness: bool | None = None) -> dict:
-    """Set bass and/or treble (-10..10) and/or loudness for a player."""
-    p = player(player_name)
-    if bass is not None:
-        p.bass = max(-10, min(10, bass))
-    if treble is not None:
-        p.treble = max(-10, min(10, treble))
-    if loudness is not None:
-        p.loudness = loudness
-    return get_eq(player_name)
-
-
-@tool()
-def get_sleep_timer(player_name: str) -> dict:
-    """Seconds remaining on the group's sleep timer (null if none)."""
-    return {"seconds_remaining": coordinator(player_name).get_sleep_timer()}
-
-
-@tool()
-def set_sleep_timer(player_name: str, minutes: int | None) -> str:
-    """Set the group's sleep timer in minutes, or null to cancel it."""
-    c = coordinator(player_name)
-    c.set_sleep_timer(minutes * 60 if minutes else None)
-    return f"Sleep timer {'set to ' + str(minutes) + ' min' if minutes else 'cancelled'} for {_label(c.group)}"
-
-
-@tool()
-def list_alarms() -> dict:
-    """List alarms configured in the S1 system."""
+def get_system(room: str | None = None, refresh: bool = False) -> dict:
+    """Without room: every group (what it's playing, its volume), every player, and the alarms.
+    With room: details for that room's group: track, position, volumes per player, shuffle/repeat/
+    crossfade, and sleep timer. refresh=true re-scans the network for speakers."""
+    z = zones(refresh=refresh)
+    if room:
+        c = coordinator(room)
+        g = c.group
+        return {
+            "group": _label(g),
+            **_now_playing(c),
+            "group_volume": g.volume,
+            "group_muted": g.mute,
+            "players": [{"name": m.player_name, "volume": m.volume, "muted": m.mute}
+                        for m in sorted(g.members, key=lambda m: m.player_name) if m.is_visible],
+            "shuffle": c.shuffle,
+            "repeat": {False: "off", True: "all", "ONE": "one"}.get(c.repeat, c.repeat),
+            "crossfade": c.cross_fade,
+            "sleep_timer_s": c.get_sleep_timer(),
+        }
     from soco.alarms import get_alarms
 
-    any_zone = next(iter(zones().values()))
-    return {"alarms": [
-        {
-            "id": a.alarm_id,
-            "room": a.zone.player_name,
-            "time": a.start_time.strftime("%H:%M"),
-            "recurrence": a.recurrence,
-            "enabled": a.enabled,
-            "volume": a.volume,
-        }
-        for a in get_alarms(any_zone)
+    any_zone = next(iter(z.values()))
+    groups = []
+    for g in any_zone.all_groups:
+        if not g.coordinator.is_visible:
+            continue
+        entry = _group_desc(g)
+        np = _try(lambda: _now_playing(g.coordinator), {})
+        entry.update({k: np.get(k) for k in ("state", "title", "artist", "station")})
+        entry["volume"] = _try(lambda: g.volume)
+        groups.append(entry)
+    return {
+        "system": "S1",
+        "groups": groups,
+        "players": [{"name": p.player_name, "model": _try(lambda: p.get_speaker_info().get("model_name"))}
+                    for p in sorted(z.values(), key=lambda p: p.player_name)],
+        "alarms": _try(lambda: [
+            {"room": a.zone.player_name, "time": a.start_time.strftime("%H:%M"), "recurrence": a.recurrence,
+             "enabled": a.enabled, "volume": a.volume}
+            for a in get_alarms(any_zone)
+        ], []),
+    }
+
+
+# --------------------------------------------------------------------------
+# 2. Start something playing
+# --------------------------------------------------------------------------
+Mode = Literal["replace", "play_next", "add_to_end"]
+
+
+def _spotify_uris(items: list[str]) -> list[str]:
+    """Expand artists to their top tracks; keep everything else as given."""
+    out = []
+    for uri in items:
+        if ":artist:" in uri or "/artist/" in uri:
+            artist_id = uri.rstrip("/").split("/")[-1].split(":")[-1].split("?")[0]
+            top = _spotify_get(f"artists/{artist_id}/top-tracks", {"market": SPOTIFY_MARKET})
+            out += [t["uri"] for t in top["tracks"]]
+        else:
+            out.append(uri)
+    return out
+
+
+@tool()
+def play(
+    room: str,
+    favorite: str | None = None,
+    playlist: str | None = None,
+    spotify: list[str] | None = None,
+    queue_position: int | None = None,
+    mode: Mode = "replace",
+    shuffle: bool | None = None,
+) -> str:
+    """Play on the group containing room. Give at most one source:
+    - favorite: a Sonos Favorite by title (partial match ok); always replaces what's playing.
+    - playlist: a saved Sonos playlist by title.
+    - spotify: one or more spotify: URIs or open.spotify.com links (tracks, albums, playlists, artists;
+      artists play their top tracks), in order, up to 100.
+    - queue_position: jump to this 0-based position in the current queue.
+    With no source, resumes what was playing. mode (playlist, spotify): 'replace' clears the queue and
+    plays now, 'play_next' inserts after the current track, 'add_to_end' appends.
+    shuffle, if given, is set before playing."""
+    sources = [n for n, v in (("favorite", favorite), ("playlist", playlist), ("spotify", spotify),
+                              ("queue_position", queue_position)) if v is not None]
+    if len(sources) > 1:
+        raise ValueError(f"Give one source, not {', '.join(sources)}")
+    c = coordinator(room)
+    where = _label(c.group)
+    if shuffle is not None:
+        c.shuffle = shuffle
+
+    if favorite is not None:
+        match = _match(_favorites(c), favorite, "favorite")
+        try:
+            c.play_uri(match.get_uri(), match.resource_meta_data, title=match.title)
+        except Exception:
+            # Containers (albums, playlists) must go through the queue.
+            c.clear_queue()
+            c.add_to_queue(match.reference)
+            c.play_from_queue(0)
+        return f"Playing '{match.title}' in {where}"
+
+    if queue_position is not None:
+        c.play_from_queue(queue_position)
+        return f"Playing queue position {queue_position} in {where}"
+
+    if playlist is None and spotify is None:
+        c.play()
+        return f"Playing in {where}"
+
+    next_pos = int(c.get_current_track_info().get("playlist_position") or 0) + 1 if mode == "play_next" else 0
+    if mode == "replace":
+        c.clear_queue()
+    if playlist is not None:
+        match = _match(c.get_sonos_playlists(complete_result=True), playlist, "playlist")
+        c.add_to_queue(match, position=next_pos)
+        what = f"playlist '{match.title}'"
+    else:
+        if not spotify:
+            raise ValueError("spotify is empty")
+        share = ShareLinkPlugin(c)
+        uris = _spotify_uris(spotify)[:100]
+        bad = [u for u in uris if not share.is_share_link(u)]
+        if bad:
+            raise ValueError(f"Not Spotify links or URIs: {bad[:3]}")
+        for i, u in enumerate(uris):
+            if mode == "play_next":
+                share.add_share_link_to_queue(u, position=next_pos + i)
+            else:
+                share.add_share_link_to_queue(u)
+        what = spotify[0] if len(spotify) == 1 else f"{len(uris)} Spotify items"
+    if mode == "replace":
+        c.play_from_queue(0)
+        return f"Playing {what} in {where}"
+    return f"Queued {what} ({mode}) in {where}"
+
+
+# --------------------------------------------------------------------------
+# 3. Transport
+# --------------------------------------------------------------------------
+@tool()
+def control(room: str, action: Literal["pause", "resume", "next", "previous", "seek"], position: str | None = None) -> str:
+    """Pause, resume, skip to next/previous track, or seek (position H:MM:SS, e.g. 0:01:30) on the group
+    containing room. room='all' with action='pause' pauses every group in the house."""
+    if room.strip().lower() == "all":
+        if action != "pause":
+            raise ValueError("room='all' only works with action='pause'")
+        for g in _any_zone().all_groups:
+            _try(g.coordinator.pause)
+        return "Paused all groups"
+    c = coordinator(room)
+    if action == "pause":
+        try:
+            c.pause()
+        except Exception:
+            c.stop()  # some radio streams can't pause
+        return f"Paused {_label(c.group)}"
+    if action == "resume":
+        c.play()
+        return f"Playing in {_label(c.group)}"
+    if action == "next":
+        c.next()
+        return "Skipped forward"
+    if action == "previous":
+        c.previous()
+        return "Skipped back"
+    if not position:
+        raise ValueError("seek needs position, e.g. 0:01:30")
+    c.seek(position)
+    return f"Seeked to {position}"
+
+
+# --------------------------------------------------------------------------
+# 4. Volume
+# --------------------------------------------------------------------------
+@tool()
+def set_volume(
+    room: str,
+    level: int | None = None,
+    change: int | None = None,
+    mute: bool | None = None,
+    whole_group: bool = True,
+) -> dict:
+    """Set volume to level (0-100), or change it by a delta (e.g. +5, -10), and/or mute/unmute.
+    whole_group=true (default) acts on room's whole group, keeping the rooms' relative levels;
+    false acts on that one room only."""
+    if level is not None and change is not None:
+        raise ValueError("Give level or change, not both")
+    if level is None and change is None and mute is None:
+        raise ValueError("Give level, change, or mute (use get_system to read volumes)")
+    target = player(room).group if whole_group else player(room)
+    if level is not None:
+        target.volume = max(0, min(100, level))
+    if change is not None:
+        target.set_relative_volume(change)
+    if mute is not None:
+        target.mute = mute
+    name = _label(target) if whole_group else target.player_name
+    return {"target": name, "volume": target.volume, "muted": target.mute}
+
+
+# --------------------------------------------------------------------------
+# 5. Grouping
+# --------------------------------------------------------------------------
+@tool()
+def group_rooms(
+    room: str | None = None,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    everyone: bool = False,
+) -> dict:
+    """Change which rooms play together. add: join these rooms into room's group. everyone=true: join
+    every room into room's group (party mode). remove: take these rooms out of their groups so each
+    plays on its own (room not needed)."""
+    if not (add or remove or everyone):
+        raise ValueError("Give add, remove, or everyone=true")
+    if (add or everyone) and not room:
+        raise ValueError("add and everyone need room (the group to join)")
+    for name in remove or []:
+        player(name).unjoin()
+    if everyone:
+        player(room).partymode()
+    elif add:
+        c = coordinator(room)
+        for name in add:
+            p = player(name)
+            if p.uid != c.uid:
+                p.join(c)
+    time.sleep(1)
+    groups = [_group_desc(g) for g in _any_zone().all_groups if g.coordinator.is_visible]
+    return {"groups": groups}
+
+
+# --------------------------------------------------------------------------
+# 6. Queue
+# --------------------------------------------------------------------------
+@tool()
+def queue(room: str, action: Literal["show", "remove", "clear"] = "show", position: int | None = None,
+          limit: int = 50) -> dict:
+    """Show the play queue of room's group (up to limit items), remove the item at a 0-based position,
+    or clear it. To play from a position use play(queue_position=...)."""
+    c = coordinator(room)
+    if action == "remove":
+        if position is None:
+            raise ValueError("remove needs position")
+        c.remove_from_queue(position)
+    elif action == "clear":
+        c.clear_queue()
+    return {"group": _label(c.group), "queue": [
+        {"position": i, "title": t.title, "artist": getattr(t, "creator", None), "album": getattr(t, "album", None)}
+        for i, t in enumerate(c.get_queue(max_items=max(1, limit)))
     ]}
 
 
 # --------------------------------------------------------------------------
-# Spotify (uses the Spotify account linked in the Sonos S1 app)
+# 7. Finding music
 # --------------------------------------------------------------------------
 _sp_token: tuple[str, float] = ("", 0.0)
 
@@ -630,14 +535,28 @@ def _artists(item: dict) -> str:
     return ", ".join(a["name"] for a in item.get("artists", []))
 
 
+def _clamp(n: int, hi: int = 50) -> int:
+    return max(1, min(n, hi))
+
+
 @tool()
-def search_spotify(
-    query: str,
+def find_music(
+    source: Literal["favorites", "playlists", "spotify"],
+    query: str | None = None,
     type: Literal["track", "album", "artist", "playlist"] = "track",
     limit: int = 10,
 ) -> dict:
-    """Search Spotify. Returns items with a spotify: URI to pass to play_spotify."""
-    data = _spotify_get("search", {"q": query, "type": type, "limit": max(1, min(limit, 50)), "market": SPOTIFY_MARKET})
+    """List the household's Sonos Favorites or saved Sonos playlists (query filters by title), or search
+    Spotify (query required; type picks tracks, albums, artists, or playlists). Pass a result to play:
+    favorites as favorite=, playlists as playlist=, Spotify results' uri in spotify=[...]."""
+    if source in ("favorites", "playlists"):
+        z = _any_zone()
+        items = _favorites(z) if source == "favorites" else z.get_sonos_playlists(complete_result=True)
+        titles = [i.title for i in items if not query or query.lower() in i.title.lower()]
+        return {source: titles}
+    if not query:
+        raise ValueError("Spotify search needs query")
+    data = _spotify_get("search", {"q": query, "type": type, "limit": _clamp(limit), "market": SPOTIFY_MARKET})
     out = []
     for item in data[f"{type}s"]["items"]:
         if not item:
@@ -653,43 +572,71 @@ def search_spotify(
     return {"results": out}
 
 
+# --------------------------------------------------------------------------
+# 8. Room and group settings
+# --------------------------------------------------------------------------
 @tool()
-def play_spotify(
-    player_name: str,
-    uri: str,
-    mode: Literal["replace", "play_next", "add_to_end"] = "replace",
-) -> str:
-    """Play a Spotify track, album, playlist, or artist (spotify: URI or open.spotify.com link) on the
-    group containing this player. mode: 'replace' clears the queue and plays now, 'play_next' inserts
-    after the current track, 'add_to_end' appends. Artists play their top tracks."""
-    c = coordinator(player_name)
-    share = ShareLinkPlugin(c)
-    uris = [uri]
-    if ":artist:" in uri or "/artist/" in uri:
-        artist_id = uri.rstrip("/").split("/")[-1].split(":")[-1].split("?")[0]
-        top = _spotify_get(f"artists/{artist_id}/top-tracks", {"market": SPOTIFY_MARKET})
-        uris = [t["uri"] for t in top["tracks"]]
-    elif not share.is_share_link(uri):
-        raise ValueError(f"Not a Spotify link or URI: {uri}")
-
-    if mode == "replace":
-        c.clear_queue()
-        for u in uris:
-            share.add_share_link_to_queue(u)
-        c.play_from_queue(0)
-        return f"Playing {uri} in {_label(c.group)}"
-    if mode == "play_next":
-        cur = int(c.get_current_track_info().get("playlist_position") or 0)
-        for i, u in enumerate(uris):
-            share.add_share_link_to_queue(u, position=cur + 1 + i)
-        return f"Queued {uri} to play next in {_label(c.group)}"
-    for u in uris:
-        share.add_share_link_to_queue(u)
-    return f"Added {uri} to the end of the queue in {_label(c.group)}"
+def room_settings(
+    room: str,
+    shuffle: bool | None = None,
+    repeat: Literal["off", "all", "one"] | None = None,
+    crossfade: bool | None = None,
+    sleep_minutes: int | None = None,
+    bass: int | None = None,
+    treble: int | None = None,
+    loudness: bool | None = None,
+    night_sound: bool | None = None,
+    speech_enhancement: bool | None = None,
+    input: Literal["tv", "line_in"] | None = None,
+) -> dict:
+    """Read or change settings; omitted values stay as they are, and the current settings come back.
+    For room's group: shuffle, repeat, crossfade, sleep_minutes (0 cancels the timer).
+    For the one room: bass and treble (-10..10), loudness; on home theater players night_sound and
+    speech_enhancement; input switches to the TV (Playbar, Beam...) or line-in (Play:5, Connect...)."""
+    p = player(room)
+    c = p.group.coordinator
+    if shuffle is not None:
+        c.shuffle = shuffle
+    if repeat is not None:
+        c.repeat = {"off": False, "all": True, "one": "ONE"}[repeat]
+    if crossfade is not None:
+        c.cross_fade = crossfade
+    if sleep_minutes is not None:
+        c.set_sleep_timer(sleep_minutes * 60 if sleep_minutes > 0 else None)
+    if bass is not None:
+        p.bass = max(-10, min(10, bass))
+    if treble is not None:
+        p.treble = max(-10, min(10, treble))
+    if loudness is not None:
+        p.loudness = loudness
+    if night_sound is not None:
+        p.night_mode = night_sound
+    if speech_enhancement is not None:
+        p.dialog_mode = speech_enhancement
+    if input == "tv":
+        p.switch_to_tv()
+    elif input == "line_in":
+        p.switch_to_line_in()
+    out = {
+        "room": p.player_name,
+        "group": _label(p.group),
+        "shuffle": c.shuffle,
+        "repeat": {False: "off", True: "all", "ONE": "one"}.get(c.repeat, c.repeat),
+        "crossfade": c.cross_fade,
+        "sleep_timer_s": c.get_sleep_timer(),
+        "bass": p.bass,
+        "treble": p.treble,
+        "loudness": p.loudness,
+    }
+    for key, read in (("night_sound", lambda: p.night_mode), ("speech_enhancement", lambda: p.dialog_mode)):
+        value = _try(read)
+        if value is not None:
+            out[key] = value
+    return out
 
 
 # --------------------------------------------------------------------------
-# Your Spotify listening (read-only, needs a one-time account link)
+# 9-10. Your Spotify listening (read-only, one link per person)
 # --------------------------------------------------------------------------
 spotify_user = SpotifyUser(
     client_id=SPOTIFY_CLIENT_ID,
@@ -699,133 +646,92 @@ spotify_user = SpotifyUser(
     accounts_url=SPOTIFY_ACCOUNTS_URL,
     api_url=SPOTIFY_API_URL,
 )
-TimeRange = Literal["short_term", "medium_term", "long_term"]
+
+
+def _caller() -> str:
+    """Whose Spotify link a call uses. Each OAuth login is its own person; the static token
+    (and static-token-only mode) is the server owner."""
+    tok = get_access_token()
+    if tok is None or tok.client_id == STATIC_CLIENT_ID:
+        return OWNER
+    if not tok.subject:
+        raise ToolError("This connection doesn't say who you are. Disconnect and reconnect the connector.")
+    return f"sub:{tok.subject}"
 
 
 def _track(t: dict) -> dict:
     return {"name": t["name"], "artist": _artists(t), "album": (t.get("album") or {}).get("name"), "uri": t["uri"]}
 
 
-def _clamp(n: int, hi: int = 50) -> int:
-    return max(1, min(n, hi))
+@tool()
+def spotify_account(action: Literal["status", "connect", "reconnect", "disconnect"] = "status") -> dict:
+    """Your own Spotify link, which my_spotify needs (each person in the house links their own).
+    'connect' returns a login URL the user must open and approve (works once, expires in 15 minutes);
+    'reconnect' links a different account; 'disconnect' forgets the link."""
+    user = _caller()
+    st = spotify_user.status(user)
+    if action == "status":
+        return st
+    if action == "disconnect":
+        spotify_user.disconnect(user)
+        return {"connected": False, "note": "Disconnected. Remove the app at spotify.com/account/apps to revoke it fully."}
+    if st["connected"] and action == "connect":
+        return {**st, "note": "Already connected. Use action='reconnect' to link a different account."}
+    return {**st, "login_url": spotify_user.login_url(user),
+            "note": "Ask the user to open login_url and approve; then my_spotify works."}
 
 
 @tool()
-def connect_spotify_account(reconnect: bool = False) -> dict:
-    """Link the user's Spotify account (read-only) so the listening tools work. Returns the current
-    link, or a login URL the user must open in their browser; it expires after 15 minutes and works once.
-    Pass reconnect=True to link a different account."""
-    st = spotify_user.status()
-    if st["connected"] and not reconnect:
-        return {**st, "note": "Already connected. Pass reconnect=True to link a different account."}
-    return {**st, "login_url": spotify_user.login_url(),
-            "note": "Ask the user to open login_url and approve; then the listening tools work."}
-
-
-@tool()
-def disconnect_spotify_account() -> str:
-    """Forget the linked Spotify account (deletes the stored token)."""
-    spotify_user.disconnect()
-    return "Spotify account disconnected. Remove the app's access at spotify.com/account/apps to revoke it fully."
-
-
-@tool()
-def get_my_top_tracks(time_range: TimeRange = "short_term", limit: int = 20) -> dict:
-    """The user's most-played Spotify tracks. short_term ≈ last 4 weeks (closest to On Repeat),
-    medium_term ≈ 6 months, long_term ≈ all time."""
-    data = spotify_user.get("me/top/tracks", {"time_range": time_range, "limit": _clamp(limit)})
-    return {"time_range": time_range, "tracks": [_track(t) for t in data["items"]]}
-
-
-@tool()
-def get_my_top_artists(time_range: TimeRange = "short_term", limit: int = 20) -> dict:
-    """The user's most-played Spotify artists, with genres. short_term ≈ last 4 weeks,
-    medium_term ≈ 6 months, long_term ≈ all time."""
-    data = spotify_user.get("me/top/artists", {"time_range": time_range, "limit": _clamp(limit)})
-    return {"time_range": time_range, "artists": [
-        {"name": a["name"], "genres": a.get("genres", []), "uri": a["uri"]} for a in data["items"]]}
-
-
-@tool()
-def get_my_recently_played(limit: int = 30) -> dict:
-    """Tracks the user recently played on Spotify (any device, newest first; up to 50).
-    Plays through Sonos may not appear here."""
-    data = spotify_user.get("me/player/recently-played", {"limit": _clamp(limit)})
-    return {"tracks": [{**_track(i["track"]), "played_at": i["played_at"]} for i in data["items"]]}
-
-
-@tool()
-def get_my_spotify_playback() -> dict:
-    """What the user is playing on Spotify right now (phone, computer, Connect devices), if anything.
-    For the Sonos speakers use get_now_playing instead."""
-    data = spotify_user.get("me/player", {"additional_types": "track,episode"})
-    if not data or not data.get("item"):
-        return {"playing": False}
-    item = data["item"]
-    out = {"playing": bool(data.get("is_playing")), "device": (data.get("device") or {}).get("name"),
-           "progress_s": (data.get("progress_ms") or 0) // 1000, "shuffle": data.get("shuffle_state"),
-           "repeat": data.get("repeat_state")}
-    if item.get("type") == "track":
-        out["track"] = _track(item)
-    else:
-        out["episode"] = {"name": item["name"], "show": (item.get("show") or {}).get("name"), "uri": item["uri"]}
-    return out
-
-
-@tool()
-def get_my_liked_songs(limit: int = 30, offset: int = 0) -> dict:
-    """The user's Liked Songs on Spotify, most recently liked first."""
-    data = spotify_user.get("me/tracks", {"limit": _clamp(limit), "offset": max(0, offset), "market": SPOTIFY_MARKET})
-    return {"total": data.get("total"), "tracks": [{**_track(i["track"]), "added_at": i["added_at"]}
-                                                   for i in data["items"] if i.get("track")]}
-
-
-@tool()
-def get_my_spotify_playlists(limit: int = 50, offset: int = 0) -> dict:
-    """Playlists in the user's Spotify library (their own and followed). Pass a uri to play_spotify."""
-    data = spotify_user.get("me/playlists", {"limit": _clamp(limit), "offset": max(0, offset)})
-    return {"total": data.get("total"), "playlists": [
-        {"name": p["name"], "owner": (p.get("owner") or {}).get("display_name"), "uri": p["uri"],
-         "tracks": (p.get("tracks") or p.get("items") or {}).get("total")}
-        for p in data["items"] if p]}
-
-
-@tool()
-def get_my_followed_artists(limit: int = 50) -> dict:
-    """Artists the user follows on Spotify."""
-    data = spotify_user.get("me/following", {"type": "artist", "limit": _clamp(limit)})
+def my_spotify(
+    view: Literal["top_tracks", "top_artists", "recently_played", "now_playing", "liked_songs", "playlists",
+                  "followed_artists"],
+    time_range: Literal["short_term", "medium_term", "long_term"] = "short_term",
+    limit: int = 20,
+    offset: int = 0,
+) -> dict:
+    """The caller's own Spotify listening (needs spotify_account connect once). Views: top_tracks and
+    top_artists (time_range: short_term ≈ 4 weeks, closest to On Repeat; medium_term ≈ 6 months;
+    long_term ≈ all time), recently_played (any device; Sonos plays may be missing), now_playing (on
+    their phone/computer, not the speakers), liked_songs, playlists, followed_artists. offset pages
+    liked_songs and playlists. Every item has a uri to pass to play(spotify=[...])."""
+    user = _caller()
+    n = _clamp(limit)
+    if view == "top_tracks":
+        data = spotify_user.get(user, "me/top/tracks", {"time_range": time_range, "limit": n})
+        return {"time_range": time_range, "tracks": [_track(t) for t in data["items"]]}
+    if view == "top_artists":
+        data = spotify_user.get(user, "me/top/artists", {"time_range": time_range, "limit": n})
+        return {"time_range": time_range, "artists": [
+            {"name": a["name"], "genres": a.get("genres", []), "uri": a["uri"]} for a in data["items"]]}
+    if view == "recently_played":
+        data = spotify_user.get(user, "me/player/recently-played", {"limit": n})
+        return {"tracks": [{**_track(i["track"]), "played_at": i["played_at"]} for i in data["items"]]}
+    if view == "now_playing":
+        data = spotify_user.get(user, "me/player", {"additional_types": "track,episode"})
+        if not data or not data.get("item"):
+            return {"playing": False}
+        item = data["item"]
+        out = {"playing": bool(data.get("is_playing")), "device": (data.get("device") or {}).get("name"),
+               "progress_s": (data.get("progress_ms") or 0) // 1000, "shuffle": data.get("shuffle_state"),
+               "repeat": data.get("repeat_state")}
+        if item.get("type") == "track":
+            out["track"] = _track(item)
+        else:
+            out["episode"] = {"name": item["name"], "show": (item.get("show") or {}).get("name"), "uri": item["uri"]}
+        return out
+    if view == "liked_songs":
+        data = spotify_user.get(user, "me/tracks", {"limit": n, "offset": max(0, offset), "market": SPOTIFY_MARKET})
+        return {"total": data.get("total"), "tracks": [{**_track(i["track"]), "added_at": i["added_at"]}
+                                                       for i in data["items"] if i.get("track")]}
+    if view == "playlists":
+        data = spotify_user.get(user, "me/playlists", {"limit": n, "offset": max(0, offset)})
+        return {"total": data.get("total"), "playlists": [
+            {"name": p["name"], "owner": (p.get("owner") or {}).get("display_name"), "uri": p["uri"],
+             "tracks": (p.get("tracks") or p.get("items") or {}).get("total")}
+            for p in data["items"] if p]}
+    data = spotify_user.get(user, "me/following", {"type": "artist", "limit": n})
     return {"artists": [{"name": a["name"], "genres": a.get("genres", []), "uri": a["uri"]}
                         for a in data["artists"]["items"]]}
-
-
-@tool()
-def play_spotify_tracks(
-    player_name: str,
-    uris: list[str],
-    mode: Literal["replace", "play_next", "add_to_end"] = "replace",
-) -> str:
-    """Queue several Spotify tracks (spotify: URIs or links, e.g. from get_my_top_tracks) on the group
-    containing this player, in order. mode works as in play_spotify. Up to 100 tracks."""
-    if not uris:
-        raise ValueError("uris is empty")
-    uris = uris[:100]
-    c = coordinator(player_name)
-    share = ShareLinkPlugin(c)
-    bad = [u for u in uris if not share.is_share_link(u)]
-    if bad:
-        raise ValueError(f"Not Spotify links or URIs: {bad[:3]}")
-    if mode == "replace":
-        c.clear_queue()
-    pos = int(c.get_current_track_info().get("playlist_position") or 0) if mode == "play_next" else 0
-    for i, u in enumerate(uris):
-        if mode == "play_next":
-            share.add_share_link_to_queue(u, position=pos + 1 + i)
-        else:
-            share.add_share_link_to_queue(u)
-    if mode == "replace":
-        c.play_from_queue(0)
-        return f"Playing {len(uris)} tracks in {_label(c.group)}"
-    return f"Queued {len(uris)} tracks ({mode}) in {_label(c.group)}"
 
 
 # --------------------------------------------------------------------------

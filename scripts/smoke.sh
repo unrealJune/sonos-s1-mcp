@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Smoke-test a built image: health, auth, OAuth metadata, tool listing.
+# Smoke-test a built image: health, auth, tool listing, the OAuth flow, and
+# per-person Spotify links.
 # Usage: scripts/smoke.sh <image>
 set -euo pipefail
 IMAGE="${1:?usage: smoke.sh <image>}"
@@ -34,53 +35,59 @@ expect_code 401 -X POST "localhost:$PORT/mcp"
 expect_code 401 -X POST "localhost:$PORT/mcp" -H "Authorization: Bearer wrong"
 count=$(rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["result"]["tools"]))')
 echo "tools: $count"
-[[ "$count" -ge 50 ]] || { echo "expected >= 50 tools"; exit 1; }
+[[ "$count" -eq 10 ]] || { echo "expected 10 tools"; exit 1; }
 rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c '
 import sys, json
 tools = {t["name"]: t for t in json.load(sys.stdin)["result"]["tools"]}
-props = tools["set_play_modes"]["inputSchema"]["properties"]
-assert {"player_name", "shuffle", "repeat", "crossfade"} <= set(props), props
-assert tools["set_play_modes"]["inputSchema"]["required"] == ["player_name"]
+props = tools["room_settings"]["inputSchema"]["properties"]
+assert {"room", "shuffle", "repeat", "crossfade", "bass", "input"} <= set(props), props
+assert tools["room_settings"]["inputSchema"]["required"] == ["room"]
 ' || { echo "tool input schema wrong"; exit 1; }
 curl -s -X POST "localhost:$PORT/mcp" -H "Host: sonos.example.com" -H "Authorization: Bearer smoke" \
   -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q '"tools"' || { echo "public Host header rejected"; exit 1; }
-rpc smoke '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_households_and_groups_and_players","arguments":{}}}' \
+rpc smoke '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_system","arguments":{}}}' \
   | grep -q "No Sonos players found" || { echo "expected clean no-speakers error"; exit 1; }
 
-echo "== spotify account link (fake Spotify)"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-SNET="smoke-snet-$$"
-SP="smoke-spotify-$$"
-cleanup_sp() { docker rm -f "$SP" >/dev/null 2>&1 || true; docker network rm "$SNET" >/dev/null 2>&1 || true; }
-trap 'cleanup; cleanup_sp' EXIT
-docker network create "$SNET" >/dev/null
-docker run -d --name "$SP" --network "$SNET" -p 19100:9100 -v "$HERE/tests:/t:ro" \
-  --entrypoint python "$IMAGE" /t/fake_spotify.py >/dev/null
-start --network "$SNET" -e MCP_AUTH_TOKEN=smoke -e PUBLIC_URL="http://localhost:$PORT" -e DATA_DIR=/tmp \
-  -e SPOTIFY_CLIENT_ID=sp-client -e SPOTIFY_CLIENT_SECRET=sp-secret \
-  -e SPOTIFY_ACCOUNTS_URL="http://$SP:9100" -e SPOTIFY_API_URL="http://$SP:9100/v1"
-python3 "$HERE/tests/spotify_e2e.py" "http://localhost:$PORT" smoke "http://$SP:9100" "http://localhost:19100" \
-  || { docker logs "$NAME"; exit 1; }
-cleanup_sp
 
-echo "== oauth mode (fake OIDC provider)"
+echo "== oauth mode (fake OIDC provider), then Spotify links for two people (fake Spotify)"
 NET="smoke-net-$$"
 IDP="smoke-idp-$$"
-cleanup_oauth() { docker rm -f "$IDP" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; }
+SP="smoke-spotify-$$"
+DATA="$(mktemp -d)"
+cleanup_oauth() {
+  docker rm -f "$IDP" "$SP" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -rf "$DATA"
+}
 trap 'cleanup; cleanup_oauth' EXIT
 docker network create "$NET" >/dev/null
+docker run -d --name "$SP" --network "$NET" -p 19100:9100 -v "$HERE/tests:/t:ro" \
+  --entrypoint python "$IMAGE" /t/fake_spotify.py >/dev/null
+# A link from before links were per person; it should become the owner's.
+chmod 777 "$DATA"
+echo '{"id": "legacy", "display_name": "Legacy", "refresh_token": "stale", "linked_at": "2026-01-01T00:00:00Z"}' \
+  > "$DATA/spotify_user.json"
 for expect in allowed denied; do
   groups=$([[ $expect == allowed ]] && echo "authentik Admins,others" || echo "others")
   docker rm -f "$IDP" >/dev/null 2>&1 || true
   docker run -d --name "$IDP" --network "$NET" -p 19000:9000 -v "$HERE/tests:/t:ro" \
     -e PUBLIC=http://localhost:19000 -e INTERNAL="http://$IDP:9000" -e GROUPS="$groups" \
     --entrypoint python "$IMAGE" /t/fake_oidc.py >/dev/null
-  start --network "$NET" -e MCP_AUTH_TOKEN=smoke -e PUBLIC_URL="http://localhost:$PORT" \
+  start --network "$NET" -v "$DATA:/data" -e MCP_AUTH_TOKEN=smoke -e PUBLIC_URL="http://localhost:$PORT" \
     -e OIDC_ISSUER="http://$IDP:9000/" -e OIDC_CLIENT_ID=upstream-client -e OIDC_CLIENT_SECRET=upstream-secret \
-    -e OIDC_ALLOWED_GROUPS="authentik Admins" -e DATA_DIR=/tmp
+    -e OIDC_ALLOWED_GROUPS="authentik Admins" -e DATA_DIR=/data \
+    -e SPOTIFY_CLIENT_ID=sp-client -e SPOTIFY_CLIENT_SECRET=sp-secret \
+    -e SPOTIFY_ACCOUNTS_URL="http://$SP:9100" -e SPOTIFY_API_URL="http://$SP:9100/v1"
   rpc smoke '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q '"tools"' || { echo "static token rejected in oauth mode"; exit 1; }
-  python3 "$HERE/tests/oauth_e2e.py" "http://localhost:$PORT" "$expect" || { docker logs "$NAME"; exit 1; }
+  if [[ $expect == allowed ]]; then
+    python3 "$HERE/tests/oauth_e2e.py" "http://localhost:$PORT" allowed "$DATA/person-token" || { docker logs "$NAME"; exit 1; }
+    python3 "$HERE/tests/spotify_e2e.py" "http://localhost:$PORT" smoke "$(cat "$DATA/person-token")" \
+      "http://$SP:9100" "http://localhost:19100" || { docker logs "$NAME"; exit 1; }
+  else
+    python3 "$HERE/tests/oauth_e2e.py" "http://localhost:$PORT" denied || { docker logs "$NAME"; exit 1; }
+  fi
 done
 
 echo "smoke test passed"

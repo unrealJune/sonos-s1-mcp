@@ -1,12 +1,16 @@
-"""Read-only link to one Spotify account, so Claude can see your listening.
+"""Read-only links to Spotify accounts, one per person, so Claude can see their listening.
 
 Spotify's Web API only exposes listening data (top tracks, recently played,
-liked songs, ...) to a user-authorized token. The link is made once: a tool
-returns a Spotify login URL whose `state` is a single-use nonce, Spotify sends
-the browser to /spotify/callback, and the refresh token lands in DATA_DIR.
-Only callers already authorized on /mcp can mint a nonce, so the callback
-itself needs no login. Scopes are read-only; nothing here can change your
-Spotify library or playback.
+liked songs, ...) to a user-authorized token. Each person links once: a tool
+returns a Spotify login URL whose `state` is a single-use nonce bound to the
+caller, Spotify sends the browser to /spotify/callback, and the refresh token
+lands in DATA_DIR/spotify_users.json under that caller's key. Only callers
+already authorized on /mcp can mint a nonce, so the callback itself needs no
+login. Scopes are read-only; nothing here can change a Spotify library or
+playback.
+
+Callers are keyed by who they are on /mcp (see server.py `_caller`), so one
+household member never sees another's listening.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ SCOPES = [
     "user-follow-read",
 ]
 STATE_TTL = 15 * 60
+OWNER = "owner"  # the static-token caller, and the home of a link made before links were per person
 
 
 class NotLinked(RuntimeError):
@@ -45,48 +50,68 @@ class SpotifyUser:
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = f"{public_url}/spotify/callback" if public_url else ""
-        self.path = os.path.join(data_dir, "spotify_user.json")
+        self.path = os.path.join(data_dir, "spotify_users.json")
         self.accounts_url = accounts_url
         self.api_url = api_url
         self._lock = threading.Lock()
-        self._states: dict[str, float] = {}
-        self._access: tuple[str, float] = ("", 0.0)
+        self._states: dict[str, tuple[float, str]] = {}  # state -> (expires_at, user key)
+        self._access: dict[str, tuple[str, float]] = {}  # user key -> (access token, expires_at)
+        self._migrate(os.path.join(data_dir, "spotify_user.json"))
 
     # ------------------------------------------------------------ storage
-    def _load(self) -> dict | None:
+    def _migrate(self, legacy: str) -> None:
+        """Earlier versions kept one link for the whole server; it becomes the owner's."""
+        try:
+            with open(legacy) as f:
+                data = json.load(f)
+        except (FileNotFoundError, ValueError):
+            return
+        with self._lock:
+            links = self._load_all()
+            links.setdefault(OWNER, data)
+            self._save_all(links)
+        os.replace(legacy, legacy + ".migrated")
+        print(f"spotify: moved the single linked account ({data.get('display_name') or data.get('id')}) to the owner")
+
+    def _load_all(self) -> dict[str, dict]:
         try:
             with open(self.path) as f:
                 return json.load(f)
         except FileNotFoundError:
-            return None
+            return {}
 
-    def _save(self, data: dict | None) -> None:
-        if data is None:
-            try:
-                os.remove(self.path)
-            except FileNotFoundError:
-                pass
-            self._access = ("", 0.0)
-            return
+    def _save_all(self, links: dict[str, dict]) -> None:
         tmp = self.path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
+            json.dump(links, f)
         os.replace(tmp, self.path)
 
-    def status(self) -> dict:
-        data = self._load()
+    def _load(self, user: str) -> dict | None:
+        return self._load_all().get(user)
+
+    def _save(self, user: str, data: dict | None) -> None:
+        links = self._load_all()
+        if data is None:
+            links.pop(user, None)
+            self._access.pop(user, None)
+        else:
+            links[user] = data
+        self._save_all(links)
+
+    def status(self, user: str) -> dict:
+        data = self._load(user)
         if not data:
             return {"connected": False}
         return {"connected": True, "spotify_user": data.get("display_name") or data.get("id"),
                 "since": data.get("linked_at")}
 
-    def disconnect(self) -> None:
+    def disconnect(self, user: str) -> None:
         with self._lock:
-            self._save(None)
+            self._save(user, None)
 
     # ------------------------------------------------------------ login
-    def login_url(self) -> str:
+    def login_url(self, user: str) -> str:
         if not (self.client_id and self.client_secret):
             raise RuntimeError("Spotify needs SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.")
         if not self.redirect_uri:
@@ -94,8 +119,8 @@ class SpotifyUser:
         now = time.time()
         state = secrets.token_urlsafe(24)
         with self._lock:
-            self._states = {s: t for s, t in self._states.items() if t > now}
-            self._states[state] = now + STATE_TTL
+            self._states = {s: v for s, v in self._states.items() if v[0] > now}
+            self._states[state] = (now + STATE_TTL, user)
         return f"{self.accounts_url}/authorize?" + urlencode({
             "response_type": "code",
             "client_id": self.client_id,
@@ -109,7 +134,7 @@ class SpotifyUser:
         q = request.query_params
         state = q.get("state", "")
         with self._lock:
-            expires = self._states.pop(state, 0)
+            expires, user = self._states.pop(state, (0.0, ""))
         if expires < time.time():
             return _page("Link expired", "This Spotify link expired or was already used. Ask Claude for a new one.", 400)
         if q.get("error") or not q.get("code"):
@@ -127,41 +152,42 @@ class SpotifyUser:
             return _page("Not connected", f"Spotify would not return the account (HTTP {me.status_code}).{hint}", 502)
         prof = me.json()
         with self._lock:
-            self._save({
+            self._save(user, {
                 "id": prof.get("id"),
                 "display_name": prof.get("display_name"),
                 "refresh_token": tok["refresh_token"],
                 "scope": tok.get("scope", ""),
                 "linked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             })
-            self._access = (tok["access_token"], time.time() + tok.get("expires_in", 3600))
+            self._access[user] = (tok["access_token"], time.time() + tok.get("expires_in", 3600))
         name = prof.get("display_name") or prof.get("id")
         return _page("Spotify connected", f"Connected as <strong>{html.escape(str(name))}</strong>. "
                      "You can close this tab and go back to Claude.")
 
     # ------------------------------------------------------------ API
-    def _token(self) -> str:
+    def _token(self, user: str) -> str:
         with self._lock:
-            if self._access[0] and time.time() < self._access[1] - 60:
-                return self._access[0]
-            data = self._load()
+            token, expires = self._access.get(user, ("", 0.0))
+            if token and time.time() < expires - 60:
+                return token
+            data = self._load(user)
             if not data:
-                raise NotLinked("No Spotify account is connected. Call connect_spotify_account first.")
+                raise NotLinked("Your Spotify account isn't connected. Call spotify_account with action='connect'.")
             r = httpx.post(f"{self.accounts_url}/api/token", auth=(self.client_id, self.client_secret), data={
                 "grant_type": "refresh_token", "refresh_token": data["refresh_token"]}, timeout=10)
             if r.status_code in (400, 401):
-                self._save(None)
-                raise NotLinked("Spotify revoked the connection. Call connect_spotify_account to link it again.")
+                self._save(user, None)
+                raise NotLinked("Spotify revoked the connection. Call spotify_account with action='connect' to link it again.")
             r.raise_for_status()
             tok = r.json()
             if tok.get("refresh_token") and tok["refresh_token"] != data["refresh_token"]:
-                self._save({**data, "refresh_token": tok["refresh_token"]})
-            self._access = (tok["access_token"], time.time() + tok.get("expires_in", 3600))
-            return self._access[0]
+                self._save(user, {**data, "refresh_token": tok["refresh_token"]})
+            self._access[user] = (tok["access_token"], time.time() + tok.get("expires_in", 3600))
+            return tok["access_token"]
 
-    def get(self, path: str, params: dict | None = None) -> dict | None:
+    def get(self, user: str, path: str, params: dict | None = None) -> dict | None:
         r = httpx.get(f"{self.api_url}/{path}", params=params or {},
-                      headers={"Authorization": f"Bearer {self._token()}"}, timeout=10)
+                      headers={"Authorization": f"Bearer {self._token(user)}"}, timeout=10)
         if r.status_code == 204:
             return None
         if r.status_code == 403:
