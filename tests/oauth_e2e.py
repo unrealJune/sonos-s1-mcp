@@ -1,7 +1,9 @@
 """End-to-end OAuth test against a running server and tests/fake_oidc.py.
 
-Usage: oauth_e2e.py <server-base-url> <expect: allowed|denied>
+Usage: oauth_e2e.py <server-base-url> <expect: allowed|denied> [token-file]
 Plays the MCP client (claude.ai) and the user's browser. Stdlib only.
+With token-file, logs in once more at the end and writes that access token
+there, for tests that need an OAuth user (spotify_e2e.py).
 """
 import base64
 import hashlib
@@ -72,12 +74,20 @@ s, _, body = req("POST", meta["registration_endpoint"], {
 check(s == 201, "claude.ai-style client registers")
 client = json.loads(body)
 
+def authorize_url(challenge):
+    return meta["authorization_endpoint"] + "?" + urlencode({
+        "response_type": "code", "client_id": client["client_id"], "redirect_uri": REDIRECT, "state": "st8",
+        "code_challenge": challenge, "code_challenge_method": "S256", "resource": BASE + "/mcp"})
+
+
+def pkce():
+    verifier = secrets.token_urlsafe(48)
+    return verifier, base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+
+
 # authorize -> upstream login -> callback
-verifier = secrets.token_urlsafe(48)
-challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-s, h, _ = req("GET", meta["authorization_endpoint"] + "?" + urlencode({
-    "response_type": "code", "client_id": client["client_id"], "redirect_uri": REDIRECT, "state": "st8",
-    "code_challenge": challenge, "code_challenge_method": "S256", "resource": BASE + "/mcp"}))
+verifier, challenge = pkce()
+s, h, _ = req("GET", authorize_url(challenge))
 check(s == 302 and "/authorize" in h["location"], "authorize sends the user to the identity provider")
 s, h, _ = req("GET", h["location"])
 check(s == 302 and "/oauth/callback" in h["location"], "identity provider redirects back to /oauth/callback")
@@ -129,4 +139,17 @@ check(mcp_tools(new["access_token"])[0] == 200, "new access token works")
 s, _, _ = req("POST", meta["revocation_endpoint"], {"token": new["refresh_token"], "client_id": client["client_id"],
                                                      "client_secret": client["client_secret"]}, form=True)
 check(s == 200 and mcp_tools(new["access_token"])[0] == 401, "revoking the refresh token also kills its access token")
+
+if len(sys.argv) > 3:
+    verifier, challenge = pkce()
+    _, h, _ = req("GET", authorize_url(challenge))  # -> identity provider
+    _, h, _ = req("GET", h["location"])  # -> /oauth/callback
+    _, _, page = req("GET", h["location"])  # consent page
+    fields = dict(re.findall(r'name="(request|consent)" value="([^"]+)"', page))
+    _, h, _ = req("POST", BASE + "/oauth/consent", {**fields, "action": "approve"}, form=True)
+    code = parse_qs(urlparse(h["location"]).query)["code"][0]
+    _, _, body = req("POST", meta["token_endpoint"], {**tok_req, "code": code, "code_verifier": verifier}, form=True)
+    with open(sys.argv[3], "w") as f:
+        f.write(json.loads(body)["access_token"])
+    print("ok   wrote a fresh access token for the next test")
 print("oauth e2e passed")
