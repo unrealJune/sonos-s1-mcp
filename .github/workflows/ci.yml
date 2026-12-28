@@ -16,11 +16,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install ruff && ruff check --select E9,F server.py oauth.py spotify_user.py tests
+      - run: pip install ruff && ruff check --select E9,F server.py auth.py spotify_user.py tests
       - uses: azure/setup-helm@v5
       - run: |
           helm lint charts/sonos-s1-mcp
-          helm lint charts/sonos-s1-mcp --set oidc.issuer=https://a/application/o/x/,oidc.clientId=c,publicUrl=https://s,hostNetwork=true,ingress.enabled=true,secretEnv.MCP_AUTH_TOKEN=x
+          helm lint charts/sonos-s1-mcp --set auth.issuer=https://a/,auth.jwksUrl=https://a/jwks/,auth.allowedGroups={g},publicUrl=https://s,hostNetwork=true,ingress.enabled=true
 
   image:
     runs-on: ubuntu-latest

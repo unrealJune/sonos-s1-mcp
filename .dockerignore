@@ -1,5 +1,5 @@
 *
 !server.py
-!oauth.py
+!auth.py
 !requirements.txt
 !spotify_user.py
