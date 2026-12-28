@@ -37,7 +37,7 @@ SCOPES = [
     "user-follow-read",
 ]
 STATE_TTL = 15 * 60
-OWNER = "owner"  # the static-token caller, and the home of a link made before links were per person
+OWNER = "owner"  # the caller in static-token mode, and the home of a link made before links were per person
 
 
 class NotLinked(RuntimeError):

@@ -1,8 +1,9 @@
-{{- if and .Values.oidc.issuer (not .Values.publicUrl) }}
-{{- fail "publicUrl is required when oidc.issuer is set" }}
+{{- if .Values.auth.issuer }}
+{{- if or (not .Values.publicUrl) (not .Values.auth.jwksUrl) (not .Values.auth.allowedGroups) }}
+{{- fail "auth.issuer needs publicUrl, auth.jwksUrl and auth.allowedGroups too" }}
 {{- end }}
-{{- if and .Values.oidc.issuer (not .Values.oidc.clientId) }}
-{{- fail "oidc.clientId is required when oidc.issuer is set" }}
+{{- else if (.Values.oidc).issuer }}
+{{- fail "oidc.* is no longer used: the server stopped issuing its own tokens. Set auth.* instead; see the README" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -63,14 +64,14 @@ spec:
               value: {{ .Values.sonos.cacheTtl | quote }}
             - name: PUBLIC_URL
               value: {{ .Values.publicUrl | quote }}
-            - name: OIDC_ISSUER
-              value: {{ .Values.oidc.issuer | quote }}
-            - name: OIDC_CLIENT_ID
-              value: {{ .Values.oidc.clientId | quote }}
-            - name: OIDC_ALLOWED_GROUPS
-              value: {{ join "," .Values.oidc.allowedGroups | quote }}
-            - name: ALLOWED_REDIRECT_HOSTS
-              value: {{ join "," .Values.oidc.allowedRedirectHosts | quote }}
+            - name: MCP_AUTH_ISSUER
+              value: {{ .Values.auth.issuer | quote }}
+            - name: MCP_AUTH_JWKS_URL
+              value: {{ .Values.auth.jwksUrl | quote }}
+            - name: MCP_AUTH_ALLOWED_GROUPS
+              value: {{ join "," .Values.auth.allowedGroups | quote }}
+            - name: MCP_AUTH_CLIENT_IDS
+              value: {{ join "," .Values.auth.clientIds | quote }}
             - name: DATA_DIR
               value: /data
             - name: SPOTIFY_MARKET

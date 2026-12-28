@@ -19,23 +19,24 @@ sonos:
   discoveryTimeout: 5
   cacheTtl: 300
 
-# Public HTTPS URL that Claude reaches (no trailing /mcp). Also the OAuth
-# issuer: this server is its own authorization server.
+# Public HTTPS URL that Claude reaches (no trailing /mcp).
 publicUrl: ""
 
-# Login for the OAuth flow is delegated to an OIDC provider (e.g. Authentik).
-# The client secret goes in the Secret as OIDC_CLIENT_SECRET.
-oidc:
-  # e.g. https://auth.example.com/application/o/sonos-s1/
+# Authentik issues Claude's tokens and this server only checks them. The README
+# covers the Authentik side. Leave issuer empty for static-token mode.
+auth:
+  # The tokens' `iss` claim, exactly. With Authentik's global issuer mode, the
+  # host with a trailing slash: https://auth.example.com/
   issuer: ""
-  clientId: ""
-  # Users must be in at least one of these groups (groups claim). Empty = any.
+  # e.g. https://auth.example.com/application/o/claude/jwks/
+  jwksUrl: ""
+  # Required with issuer: people must be in at least one of these (groups claim).
   allowedGroups: []
-  # Hosts dynamic client registration accepts as redirect targets.
-  allowedRedirectHosts: [claude.ai, claude.com, localhost, 127.0.0.1]
+  # OAuth client IDs whose tokens are accepted. Empty = the ones Anthropic
+  # publishes for Claude and Claude Code.
+  clientIds: []
 
-# OAuth clients and tokens (SQLite). Without persistence, a restart signs
-# every client out.
+# Spotify account links. Without persistence, a restart forgets them.
 persistence:
   enabled: true
   storageClass: ""
@@ -45,8 +46,8 @@ persistence:
 spotify:
   market: US
 
-# Secret env vars: OIDC_CLIENT_SECRET, MCP_AUTH_TOKEN, SPOTIFY_CLIENT_ID,
-# SPOTIFY_CLIENT_SECRET.
+# Secret env vars: SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, and MCP_AUTH_TOKEN
+# (static-token mode only).
 # Prefer existingSecret; otherwise the chart creates one from secretEnv.
 existingSecret: ""
 secretEnv: {}

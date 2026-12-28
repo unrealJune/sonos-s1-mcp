@@ -1,10 +1,9 @@
 """End-to-end Spotify account links for two people, against a running server and tests/fake_spotify.py.
 
-Usage: spotify_e2e.py <server-base-url> <owner-token> <person-token> <fake-spotify-internal-url> <fake-spotify-host-url>
+Usage: spotify_e2e.py <server-base-url> <june-token> <julie-token> <fake-spotify-internal-url> <fake-spotify-host-url>
 
-owner-token is MCP_AUTH_TOKEN (the server owner); person-token is an OAuth access
-token for someone else in the house. DATA_DIR must start with a legacy
-spotify_user.json (one link for the whole server, linked as "Legacy").
+The tokens are access tokens for two people in the house. DATA_DIR must already
+hold an owner's link ("Legacy") from static-token mode.
 """
 import json
 import sys
@@ -12,7 +11,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlparse
 
-BASE, OWNER, PERSON, INTERNAL, HOSTURL = (a.rstrip("/") for a in sys.argv[1:6])
+BASE, JUNE, JULIE, INTERNAL, HOSTURL = (a.rstrip("/") for a in sys.argv[1:6])
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -65,54 +64,53 @@ def link(token, account):
     return out["login_url"], get(h["location"])
 
 
-tools = rpc(OWNER, "tools/list", {})["tools"]
+tools = rpc(JUNE, "tools/list", {})["tools"]
 check(len(tools) == 10, f"the server exposes 10 tools ({len(tools)})")
 
-err, out, _ = call(OWNER, "spotify_account")
-check(not err and out["connected"] and out["spotify_user"] == "Legacy", "the old single link now belongs to the owner")
-err, out, _ = call(PERSON, "spotify_account")
-check(not err and out == {"connected": False}, "someone else in the house doesn't inherit it")
+for who in (JUNE, JULIE):
+    err, out, _ = call(who, "spotify_account")
+    check(not err and out == {"connected": False}, "nobody inherits the static-token owner's link")
 
-err, _, text = call(PERSON, "my_spotify", {"view": "top_tracks"})
+err, _, text = call(JULIE, "my_spotify", {"view": "top_tracks"})
 check(err and "spotify_account" in text, "my_spotify explains how to connect when unlinked")
 
-err, out, _ = call(PERSON, "spotify_account", {"action": "connect"})
+err, out, _ = call(JULIE, "spotify_account", {"action": "connect"})
 check(not err and out["connected"] is False and out["login_url"].startswith(INTERNAL + "/authorize"),
       "connect returns a Spotify login URL")
 s, _, _ = get(BASE + "/spotify/callback?code=x&state=forged")
 check(s == 400, "callback with a forged state is refused")
 
-login, (s, h, page) = link(PERSON, "julie")
+login, (s, h, page) = link(JULIE, "julie")
 check(s == 200 and "Connected as <strong>Julie</strong>" in page, "Julie links her own account")
 check(h.get("x-frame-options") == "DENY", "callback page can't be framed")
 state = parse_qs(urlparse(login).query)["state"][0]
 s, _, _ = get(BASE + "/spotify/callback?code=x&state=" + state)
 check(s == 400, "a login link works only once")
 
-err, out, _ = call(OWNER, "spotify_account")
-check(out["spotify_user"] == "Legacy", "Julie linking didn't touch the owner's link")
-err, out, _ = call(PERSON, "spotify_account", {"action": "connect"})
+err, out, _ = call(JUNE, "spotify_account")
+check(out == {"connected": False}, "Julie linking didn't link June")
+err, out, _ = call(JULIE, "spotify_account", {"action": "connect"})
 check(not err and out["spotify_user"] == "Julie" and "login_url" not in out, "connect reports Julie's existing link")
 
-_, (s, _, page) = link(OWNER, "june")
-check(s == 200 and "Connected as <strong>June</strong>" in page, "the owner relinks as June")
+_, (s, _, page) = link(JUNE, "june")
+check(s == 200 and "Connected as <strong>June</strong>" in page, "June links their own")
 
-err, out, _ = call(OWNER, "my_spotify", {"view": "top_tracks", "limit": 3})
+err, out, _ = call(JUNE, "my_spotify", {"view": "top_tracks", "limit": 3})
 check(not err and [t["name"] for t in out["tracks"]] == ["June song 0", "June song 1", "June song 2"],
-      "the owner sees June's top tracks (via token refresh)")
-err, out, _ = call(PERSON, "my_spotify", {"view": "top_tracks", "limit": 3})
+      "June sees June's top tracks (via token refresh)")
+err, out, _ = call(JULIE, "my_spotify", {"view": "top_tracks", "limit": 3})
 check(not err and [t["name"] for t in out["tracks"]] == ["Julie song 0", "Julie song 1", "Julie song 2"],
       "Julie sees her own top tracks, not June's")
-err, out, _ = call(PERSON, "my_spotify", {"view": "top_tracks", "time_range": "long_term", "limit": 2})
+err, out, _ = call(JULIE, "my_spotify", {"view": "top_tracks", "time_range": "long_term", "limit": 2})
 check(not err and len(out["tracks"]) == 2, "refresh token rotation is persisted")
-err, out, _ = call(PERSON, "my_spotify", {"view": "recently_played"})
+err, out, _ = call(JULIE, "my_spotify", {"view": "recently_played"})
 check(not err and out["tracks"][0]["name"] == "Julie song 7" and out["tracks"][0]["played_at"], "recently played comes back")
-err, out, _ = call(PERSON, "my_spotify", {"view": "now_playing"})
+err, out, _ = call(JULIE, "my_spotify", {"view": "now_playing"})
 check(not err and out == {"playing": False}, "nothing playing is reported cleanly")
 
-err, _, _ = call(PERSON, "spotify_account", {"action": "disconnect"})
-err, _, text = call(PERSON, "my_spotify", {"view": "top_artists"})
+err, _, _ = call(JULIE, "spotify_account", {"action": "disconnect"})
+err, _, text = call(JULIE, "my_spotify", {"view": "top_artists"})
 check(err and "spotify_account" in text, "disconnect forgets Julie's account")
-err, out, _ = call(OWNER, "my_spotify", {"view": "top_artists"})
+err, out, _ = call(JUNE, "my_spotify", {"view": "top_artists"})
 check(not err and out["artists"], "and leaves June's in place")
 print("spotify e2e passed")

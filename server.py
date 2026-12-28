@@ -23,15 +23,16 @@ from soco import SoCo
 from soco.music_library import MusicLibrary
 from soco.plugins.sharelink import ShareLinkPlugin
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
-from oauth import SCOPE, STATIC_CLIENT_ID, OIDCAuthServer
+from auth import CLAUDE_CLIENT_IDS, SCOPE, RequireGroup, TokenChecker
 from spotify_user import OWNER, SpotifyUser
 
 # --------------------------------------------------------------------------
@@ -44,19 +45,17 @@ CACHE_TTL = int(os.environ.get("SONOS_CACHE_TTL", "300"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 
-# OAuth: this server is its own authorization server (with dynamic client
-# registration, which claude.ai needs) and delegates login to an OIDC provider
-# such as Authentik. See oauth.py.
+
+def _list(name: str) -> list[str]:
+    return [v.strip() for v in os.environ.get(name, "").split(",") if v.strip()]
+
+
+# OAuth: Authentik issues Claude's tokens and this server only checks them. See auth.py.
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")  # e.g. https://sonos.example.com
-OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "")  # e.g. https://auth.example.com/application/o/sonos-s1/
-OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")
-OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
-OIDC_ALLOWED_GROUPS = [g.strip() for g in os.environ.get("OIDC_ALLOWED_GROUPS", "").split(",") if g.strip()]
-ALLOWED_REDIRECT_HOSTS = [
-    h.strip()
-    for h in os.environ.get("ALLOWED_REDIRECT_HOSTS", "claude.ai,claude.com,localhost,127.0.0.1").split(",")
-    if h.strip()
-]
+AUTH_ISSUER = os.environ.get("MCP_AUTH_ISSUER", "")  # the tokens' `iss`, exactly, e.g. https://auth.example.com/
+AUTH_JWKS_URL = os.environ.get("MCP_AUTH_JWKS_URL", "")
+AUTH_ALLOWED_GROUPS = _list("MCP_AUTH_ALLOWED_GROUPS")
+AUTH_CLIENT_IDS = _list("MCP_AUTH_CLIENT_IDS") or CLAUDE_CLIENT_IDS
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
 # Spotify Web API app credentials (search and account links; playback goes through Sonos).
@@ -67,37 +66,29 @@ SPOTIFY_MARKET = os.environ.get("SPOTIFY_MARKET", "US")
 SPOTIFY_ACCOUNTS_URL = os.environ.get("SPOTIFY_ACCOUNTS_URL", "https://accounts.spotify.com").rstrip("/")
 SPOTIFY_API_URL = os.environ.get("SPOTIFY_API_URL", "https://api.spotify.com/v1").rstrip("/")
 
-oauth: OIDCAuthServer | None = None
 _auth_kwargs = {}
-if OIDC_ISSUER:
-    missing = [n for n in ("PUBLIC_URL", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET") if not os.environ.get(n)]
-    if missing:
-        raise SystemExit(f"OIDC_ISSUER is set but {', '.join(missing)} missing")
-    oauth = OIDCAuthServer(
-        public_url=PUBLIC_URL,
-        db_path=f"{DATA_DIR}/oauth.db",
-        oidc_issuer=OIDC_ISSUER,
-        oidc_client_id=OIDC_CLIENT_ID,
-        oidc_client_secret=OIDC_CLIENT_SECRET,
-        allowed_groups=OIDC_ALLOWED_GROUPS,
-        allowed_redirect_hosts=ALLOWED_REDIRECT_HOSTS,
-        static_token=AUTH_TOKEN,
-    )
+if AUTH_ISSUER:
+    # Groups are required: the Claude clients are shared, so without a group check
+    # anyone allowed to use another MCP server could use this one.
+    missing = [n for n in ("PUBLIC_URL", "MCP_AUTH_JWKS_URL", "MCP_AUTH_ALLOWED_GROUPS") if not os.environ.get(n)]
+    if missing or not AUTH_ALLOWED_GROUPS:
+        raise SystemExit(f"MCP_AUTH_ISSUER is set but {', '.join(missing) or 'MCP_AUTH_ALLOWED_GROUPS'} missing")
     _auth_kwargs = dict(
-        auth_server_provider=oauth,
+        token_verifier=TokenChecker(issuer=AUTH_ISSUER, jwks_url=AUTH_JWKS_URL, client_ids=AUTH_CLIENT_IDS),
         auth=AuthSettings(
-            issuer_url=PUBLIC_URL,
+            issuer_url=AUTH_ISSUER,
             resource_server_url=f"{PUBLIC_URL}/mcp",
-            client_registration_options=ClientRegistrationOptions(
-                enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]
-            ),
-            revocation_options=RevocationOptions(enabled=True),
             required_scopes=[SCOPE],
-            # Every token here is issued by this server for this server, and
-            # clients may omit the optional `resource` parameter.
+            # Without offline_access Claude gets no refresh token and asks people to sign in every hour.
+            scopes_supported=[SCOPE, "offline_access"],
+            # Authentik puts the client ID in `aud`, not this server's URL. TokenChecker checks it.
             validate_token_resource=False,
         ),
     )
+elif os.environ.get("OIDC_ISSUER"):
+    # Settings from before 0.5, when this server issued its own tokens. Without this,
+    # an upgrade could quietly fall back to static-token mode, or to no auth at all.
+    raise SystemExit("OIDC_ISSUER is no longer used. Set MCP_AUTH_ISSUER and friends instead; see README.md.")
 
 mcp = MCPServer(
     "sonos-s1",
@@ -649,10 +640,10 @@ spotify_user = SpotifyUser(
 
 
 def _caller() -> str:
-    """Whose Spotify link a call uses. Each OAuth login is its own person; the static token
-    (and static-token-only mode) is the server owner."""
+    """Whose Spotify link a call uses. Each Authentik login is its own person; in static-token
+    mode, everyone is the server owner."""
     tok = get_access_token()
-    if tok is None or tok.client_id == STATIC_CLIENT_ID:
+    if tok is None:
         return OWNER
     if not tok.subject:
         raise ToolError("This connection doesn't say who you are. Disconnect and reconnect the connector.")
@@ -747,19 +738,8 @@ async def spotify_callback(request: Request):
     return await spotify_user.handle_callback(request)
 
 
-if oauth:
-
-    @mcp.custom_route("/oauth/callback", methods=["GET"])
-    async def oauth_callback(request: Request):
-        return await oauth.handle_callback(request)
-
-    @mcp.custom_route("/oauth/consent", methods=["POST"])
-    async def oauth_consent(request: Request):
-        return await oauth.handle_consent(request)
-
-
 class TokenAuth(BaseHTTPMiddleware):
-    """Static-token mode (used only when OIDC_ISSUER is unset). Accept `Authorization: Bearer <token>` or `?token=<token>`.
+    """Static-token mode (used only when MCP_AUTH_ISSUER is unset). Accept `Authorization: Bearer <token>` or `?token=<token>`.
 
     claude.ai custom connectors can't send static headers, so the query-param
     form lets you paste a URL like https://sonos.example.com/mcp?token=...
@@ -788,8 +768,11 @@ def main() -> None:
         # would 421 requests arriving via the public hostname or k8s probes.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    if oauth:
-        print(f"OAuth server at {PUBLIC_URL} (login via {OIDC_ISSUER}, groups {OIDC_ALLOWED_GROUPS or 'any'})")
+    if AUTH_ISSUER:
+        app.user_middleware.append(Middleware(RequireGroup, groups=AUTH_ALLOWED_GROUPS))  # last, so it runs after auth
+        print(f"Tokens for {PUBLIC_URL}/mcp come from {AUTH_ISSUER} (groups {AUTH_ALLOWED_GROUPS})")
+        if AUTH_TOKEN:
+            print("MCP_AUTH_TOKEN is ignored: with MCP_AUTH_ISSUER set, only Authentik's tokens are accepted.")
     else:
         if not AUTH_TOKEN:
             print("WARNING: no auth configured — anyone who can reach this server can control your speakers.")
